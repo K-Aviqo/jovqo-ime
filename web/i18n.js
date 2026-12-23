@@ -23,7 +23,7 @@ window.JOVQO_I18N = {
     side_cloud_label: '在线云候选',
     side_cloud_off: '已关闭（零外联）',
     side_cloud_on: '已主动开启',
-    version_line: 'JOVQO IME v1.1.4 (TSF) · © JOVQO / JOVQO',
+    version_line: 'JOVQO IME v1.1.5 (TSF) · © JOVQO / JOVQO',
 
     lang_cn: '中',
     lang_en: '英',
@@ -192,7 +192,7 @@ window.JOVQO_I18N = {
     dict_update_toggle: '定期自动更新词库（每周，只下载不上传）',
     dict_update_note: '词库源：rime-ice 开源词库（GPL-3.0）。只下载词库，不上传输入内容；更新失败不影响输入。',
     sub_ota: '软件更新（OTA）',
-    ota_note: '仅在您点击「检查更新」时连接 GitHub 官方仓库（K-Aviqo/jovqo-ime）查询新版本，不上传输入内容，后台不自动检查。直连失败时自动改走国内镜像（gh-proxy.com 等）下载，镜像只作传输通道，下载后仍先校验 SHA-256，校验通过且经您确认才更新；旧版自动备份，失败自动回滚。',
+    ota_note: '仅在您点击「检查更新」时连接 GitHub 官方仓库（K-Aviqo/jovqo-ime）查询新版本，不上传输入内容，后台不自动检查。优先通过国内镜像（gh-proxy.com、gh-proxy.org）查询与下载；镜像不可达时仅用 jsDelivr / jovqo.pages.dev 上的版本清单（ota.json）查询版本号，再不行才直连 GitHub（无需 VPN），镜像与清单只作传输通道，下载后仍先校验 SHA-256，校验通过且经您确认才更新；旧版自动备份，失败自动回滚。',
     ota_current: '当前版本',
     btn_check_update: '检查更新',
     btn_apply_update: '确认更新',
@@ -306,7 +306,7 @@ window.JOVQO_I18N = {
     ps_3: '• 第三方服务：仅在用户明确阅读明示并主动勾选同意后才访问所选云候选或自建 WebDAV，关闭即停零重试。',
     ps_4: '• 开关与撤销：支持一键关闭云候选、一键隐私模式、一键撤销开机自启并清理全部残留、以及彻底卸载。',
 
-    credit_title: 'JOVQO 中文输入法 v1.1.4 · Windows TSF 系统级架构',
+    credit_title: 'JOVQO 中文输入法 v1.1.5 · Windows TSF 系统级架构',
     credit_meta: '母品牌：JOVQO  |  JOVQO  |  协议：GPL-3.0-or-later（词库归属详见 LICENSE）',
     credit_sub: '系统切换：Win+Space 选择 JOVQO 中文输入法 · Shift 切换中/英 · Ctrl+Shift+P 隐私模式 · Ctrl+Shift+H 手写 · Ctrl+Shift+M 语音 · Ctrl+Shift+E 表情 · Ctrl+Shift+V 剪贴板',
 
@@ -363,7 +363,7 @@ window.JOVQO_I18N = {
     side_cloud_label: 'Online Cloud',
     side_cloud_off: 'OFF (Zero Outbound)',
     side_cloud_on: 'Opted-In ON',
-    version_line: 'JOVQO IME v1.1.4 (TSF) · © JOVQO / K',
+    version_line: 'JOVQO IME v1.1.5 (TSF) · © JOVQO / K',
 
     lang_cn: 'CN',
     lang_en: 'EN',
@@ -532,7 +532,7 @@ window.JOVQO_I18N = {
     dict_update_toggle: 'Update dictionary automatically (weekly, download only)',
     dict_update_note: 'Source: rime-ice open dictionary (GPL-3.0). Downloads only; your input is never uploaded. Failures do not affect typing.',
     sub_ota: 'Software Update (OTA)',
-    ota_note: 'Connects to the official GitHub repository (K-Aviqo/jovqo-ime) only when you click "Check for Updates". Your input is never uploaded and nothing checks in the background. If the direct connection fails, downloads automatically fall back to public mirrors (e.g. gh-proxy.com) as a transport channel only; packages are still SHA-256 verified and installed only after your confirmation, and the previous version is backed up and restored automatically on failure.',
+    ota_note: 'Connects to the official GitHub repository (K-Aviqo/jovqo-ime) only when you click "Check for Updates". Your input is never uploaded and nothing checks in the background. Checks and downloads go through public mirrors first (gh-proxy.com, then gh-proxy.org; no VPN needed); if the mirrors are unreachable, only the version number is read from a manifest (ota.json) on jsDelivr / jovqo.pages.dev before direct GitHub as the last resort; mirrors and manifests are a transport channel only; packages are still SHA-256 verified and installed only after your confirmation, and the previous version is backed up and restored automatically on failure.',
     ota_current: 'Current version',
     btn_check_update: 'Check for Updates',
     btn_apply_update: 'Update Now',
@@ -646,7 +646,7 @@ window.JOVQO_I18N = {
     ps_3: '• Third-Party Services: Online cloud or WebDAV connects only after explicit disclosure & opt-in; disabling stops all connections with zero retries.',
     ps_4: '• Controls & Revocation: One-click cloud off, Privacy Mode, auto-start revoke with 5-surface residual verification, data wipe, and clean uninstall.',
 
-    credit_title: 'JOVQO Chinese IME v1.1.4 · Windows TSF System Architecture',
+    credit_title: 'JOVQO Chinese IME v1.1.5 · Windows TSF System Architecture',
     credit_meta: 'Brand: JOVQO  |  Author: K  |  License: GPL-3.0-or-later (See LICENSE for dictionary attributions)',
     credit_sub: 'System Switch: Win+Space for JOVQO IME · Shift CN/EN · Ctrl+Shift+P Privacy · Ctrl+Shift+H Handwriting · Ctrl+Shift+M Voice · Ctrl+Shift+E Emoji · Ctrl+Shift+V Clipboard',
 

@@ -2,9 +2,9 @@
 //
 // Flow (professional-product standard, user-confirmed, never silent):
 //
-//  1. CheckLatest reads the official GitHub repository's latest-release
-//     page redirect (K-Aviqo/jovqo-ime, no GitHub API — the unauthenticated
-//     API rate limit returns 403 for many users) and reports
+//  1. CheckLatest reads the official GitHub repository's releases
+//     (K-Aviqo/jovqo-ime, mirror atom feeds first — no GitHub API, whose
+//     unauthenticated rate limit returns 403 for many users) and reports
 //     update / latest / no_release / error. It only runs when the user
 //     clicks "检查更新" — nothing checks in the background, so the
 //     zero-telemetry promise is unchanged.
@@ -15,16 +15,22 @@
 //     and deletes the download on any mismatch. A release without the
 //     .sha256 asset is refused outright.
 //
-// Source fallback (for users in mainland China without a VPN, where
-// direct GitHub can be slow): the check first tries the direct
-// github.com releases/latest redirect (mirrors cannot proxy that page
-// redirect, so it is never mirrored); if that fails it reads the
-// releases.atom feed through the public mirror prefixes in
-// DefaultMirrorPrefixes, in order, then the direct atom feed. The
-// package and its .sha256 file keep the direct -> mirror chain
-// (github.com URLs only). There is no API asset digest on this path,
+// Source order (for users in mainland China without a VPN, where
+// direct GitHub times out): mirrors first, direct last. The check
+// reads the releases.atom feed through the public mirror prefixes in
+// DefaultMirrorPrefixes (gh-proxy.com, then gh-proxy.org), then —
+// check only — the version manifests in DefaultManifestURLs
+// (jsDelivr, then the JOVQO Pages site), then the direct github.com
+// releases/latest redirect (mirrors cannot proxy that page redirect,
+// so it is never mirrored), then the direct atom feed. Manifests
+// only ever report a version number; they never carry the package
+// or its checksum. The package and its .sha256 file use the same
+// mirror -> direct chain (github.com URLs only). There is no API
+// asset digest on this path,
 // so the same-name .sha256 file is the mandatory checksum — mirrors
 // are untrusted transport, verification is never relaxed for them.
+// OTA requests never use an environment/system proxy (Proxy: nil):
+// a stale proxy variable must not break updates without a VPN.
 //  4. Apply backs up the current files as "<name>.bak-ota-<timestamp>"
 //     and replaces them. On Windows the running exe and the TSF DLLs
 //     (loaded into other apps) cannot be overwritten in place, so Apply
@@ -77,35 +83,56 @@ const Repo = "K-Aviqo/jovqo-ime"
 const DefaultLatestURL = "https://github.com/" + Repo + "/releases/latest"
 
 // DefaultAtomURL is the github.com releases Atom feed for Repo, the
-// fallback metadata source (mirror prefixes first, then direct). Its
+// primary metadata source (mirror prefixes first, direct last). Its
 // first entry carries the newest tag, title, notes and updated time.
 const DefaultAtomURL = "https://github.com/" + Repo + "/releases.atom"
 
-// DefaultMirrorPrefixes are public GitHub mirror prefixes tried, in
-// order, when a direct github.com request fails (network error,
-// timeout, HTTP 403/429/5xx). A mirror URL is the prefix prepended to
-// the full original URL, e.g.
+// DefaultMirrorPrefixes are public GitHub mirror prefixes tried
+// first, in order, before any direct github.com request (direct
+// GitHub times out from mainland China without a VPN; it stays in
+// the chain last for users who can reach it). A mirror URL is the
+// prefix prepended to the full original URL, e.g.
 // "https://gh-proxy.com/https://github.com/K-Aviqo/jovqo-ime/releases.atom".
 // They carry the releases.atom feed and the release assets (package +
 // .sha256), never the releases/latest page (its redirect does not
-// survive mirroring). ghfast.top is kept as a last resort commonly
-// used in mainland China. Mirrors only ever carry the same URLs;
-// SHA-256 verification against the .sha256 asset is identical
-// whichever source served the bytes.
+// survive mirroring). Re-checked on 2026-12-23: only these two
+// returned a legal releases.atom feed, so they are the whole chain
+// (gh-proxy.com -> gh-proxy.org -> direct); previously listed
+// mirrors that did not serve a legal atom feed were removed.
+// Mirrors only ever carry the same URLs; SHA-256 verification
+// against the .sha256 asset is identical whichever source served
+// the bytes.
 var DefaultMirrorPrefixes = []string{
 	"https://gh-proxy.com/",
 	"https://gh-proxy.org/",
-	"https://ghfast.top/",
+}
+
+// DefaultManifestURLs are check-only version-manifest fallbacks,
+// tried in order after every mirror atom feed fails and before any
+// direct github.com request. Each serves {"version":"x.y.z"} (the
+// repository-root ota.json, via jsDelivr's GitHub CDN and via the
+// JOVQO Pages site). A manifest only reports the newest version
+// number — it carries no notes, package or checksum, so downloads
+// still travel the mirror -> direct chain and SHA-256 verification
+// is unchanged. A stale manifest can only be reached when the
+// mirrors are already unreachable, and its version is still
+// compared against the running version before anything is offered.
+var DefaultManifestURLs = []string{
+	"https://cdn.jsdelivr.net/gh/K-Aviqo/jovqo-ime@main/ota.json",
+	"https://jovqo.pages.dev/ota/jovqo-ime.json",
 }
 
 // Per-attempt timeouts for the release check and the (small) checksum
-// fetch: direct GitHub gets a short leash so a blocked/slow direct
-// route falls back to a mirror quickly; mirrors get a little longer.
-// Package downloads are not bound by these (they can be large and
-// slow); they keep the generous download timeout and user cancel.
+// fetch, and for waiting on package-download response headers: each
+// mirror gets at most 8s, each check-only manifest at most 5s, and
+// direct GitHub (tried last) only 3s, so a blocked route cannot
+// stall the update. Package download
+// bodies are not bound by these (they can be large and slow); they
+// keep the generous download timeout and user cancel.
 const (
-	defaultDirectTimeout = 8 * time.Second
-	defaultMirrorTimeout = 15 * time.Second
+	defaultDirectTimeout   = 3 * time.Second
+	defaultMirrorTimeout   = 8 * time.Second
+	defaultManifestTimeout = 5 * time.Second
 )
 
 // Status is the outcome of a latest-release check.
@@ -129,6 +156,7 @@ var (
 
 const (
 	maxChecksumBytes = 64 << 10
+	maxManifestBytes = 64 << 10
 	maxPackageBytes  = 512 << 20
 	maxExtractBytes  = 512 << 20
 	maxNotesRunes    = 4000
@@ -155,8 +183,9 @@ type Result struct {
 	ExpectedSHA256 string `json:"expected_sha256,omitempty"`
 	// Source names the route that served the release metadata:
 	// "direct" (releases/latest redirect), a mirror host such as
-	// "gh-proxy.com" (atom feed), or "direct-atom". Empty when no
-	// source succeeded.
+	// "gh-proxy.com" (atom feed), a manifest host such as
+	// "cdn.jsdelivr.net" or "jovqo.pages.dev" (check-only version
+	// manifest), or "direct-atom". Empty when no source succeeded.
 	Source      string `json:"source,omitempty"`
 	PublishedAt string `json:"published_at,omitempty"`
 	Updatable   bool   `json:"updatable"`
@@ -179,13 +208,22 @@ type Client struct {
 	HTTP      *http.Client
 	UserAgent string
 	// MirrorPrefixes overrides DefaultMirrorPrefixes when non-nil
-	// (an empty slice disables mirror fallback entirely). Prefixes
-	// are only ever prepended to github.com URLs.
+	// (an empty slice disables mirrors entirely, leaving direct
+	// only). Prefixes are only ever prepended to github.com URLs.
 	MirrorPrefixes []string
+	// ManifestURLs overrides DefaultManifestURLs when non-nil (an
+	// empty slice disables the check-only manifest fallback,
+	// leaving mirrors -> direct). Manifests are only consulted by
+	// the release check, after every mirror fails.
+	ManifestURLs []string
 	// DirectTimeout / MirrorTimeout bound one check or checksum
-	// attempt per source; zero means the defaults (8s / 15s).
+	// attempt per source; zero means the defaults (3s / 8s).
 	DirectTimeout time.Duration
 	MirrorTimeout time.Duration
+	// ManifestTimeout bounds one manifest attempt; zero (or any
+	// value above the 5s cap) means 5s, a smaller value is honoured
+	// (tests). One manifest source never gets more than 5s.
+	ManifestTimeout time.Duration
 
 	// mirrorAllURLs applies mirror prefixes to non-GitHub URLs too.
 	// Test-only: dummy servers run on loopback, which production
@@ -217,11 +255,30 @@ func (c *Client) atomURL() string {
 	return DefaultAtomURL
 }
 
+// noProxyTransport clones the default transport with Proxy
+// explicitly nil: OTA traffic never honours HTTP_PROXY/HTTPS_PROXY
+// or other environment proxy settings, which otherwise break
+// mirror/direct access when no VPN/proxy is actually running.
+func noProxyTransport() *http.Transport {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
+	return tr
+}
+
 func (c *Client) httpClient() *http.Client {
 	if c != nil && c.HTTP != nil {
-		return c.HTTP
+		hc := *c.HTTP
+		switch tr := hc.Transport.(type) {
+		case nil:
+			hc.Transport = noProxyTransport()
+		case *http.Transport:
+			clone := tr.Clone()
+			clone.Proxy = nil
+			hc.Transport = clone
+		}
+		return &hc
 	}
-	return &http.Client{Timeout: 30 * time.Second}
+	return &http.Client{Timeout: 30 * time.Second, Transport: noProxyTransport()}
 }
 
 func (c *Client) userAgent() string {
@@ -231,8 +288,8 @@ func (c *Client) userAgent() string {
 	return "JOVQO-IME-OTA"
 }
 
-// sourceCandidate is one route to the same logical URL: direct first,
-// then each mirror prefix in order.
+// sourceCandidate is one route to the same logical URL: each mirror
+// prefix in order, then direct last.
 type sourceCandidate struct {
 	name   string // "direct" or the mirror host, e.g. "gh-proxy.com"
 	url    string
@@ -246,6 +303,21 @@ func (c *Client) mirrorPrefixes() []string {
 	return DefaultMirrorPrefixes
 }
 
+func (c *Client) manifestURLs() []string {
+	if c != nil && c.ManifestURLs != nil {
+		return c.ManifestURLs
+	}
+	return DefaultManifestURLs
+}
+
+// manifestTimeout bounds one check-only manifest attempt at 5s.
+func (c *Client) manifestTimeout() time.Duration {
+	if c != nil && c.ManifestTimeout > 0 && c.ManifestTimeout < defaultManifestTimeout {
+		return c.ManifestTimeout
+	}
+	return defaultManifestTimeout
+}
+
 // isGitHubURL reports whether raw is an HTTPS github.com URL — the
 // only URLs mirror prefixes may be added to.
 func isGitHubURL(raw string) bool {
@@ -256,14 +328,17 @@ func isGitHubURL(raw string) bool {
 	return strings.ToLower(u.Hostname()) == "github.com"
 }
 
-// sourceCandidates expands raw into the ordered fallback chain:
-// direct, then gh-proxy.com, gh-proxy.org, ghfast.top (or the
-// configured prefixes). Non-GitHub URLs stay direct-only.
+// sourceCandidates expands raw into the ordered source chain:
+// mirrors first (gh-proxy.com, then gh-proxy.org — or the
+// configured prefixes), direct last. Non-GitHub URLs stay
+// direct-only. (Manifests never appear here: they are check-only
+// and carry neither the package nor its checksum.)
 func (c *Client) sourceCandidates(raw string) []sourceCandidate {
-	cands := []sourceCandidate{{name: "direct", url: raw}}
+	direct := sourceCandidate{name: "direct", url: raw}
 	if !isGitHubURL(raw) && (c == nil || !c.mirrorAllURLs) {
-		return cands
+		return []sourceCandidate{direct}
 	}
+	var cands []sourceCandidate
 	seen := map[string]bool{}
 	for _, prefix := range c.mirrorPrefixes() {
 		prefix = strings.TrimSpace(prefix)
@@ -280,7 +355,7 @@ func (c *Client) sourceCandidates(raw string) []sourceCandidate {
 		}
 		cands = append(cands, sourceCandidate{name: name, url: prefix + raw, mirror: true})
 	}
-	return cands
+	return append(cands, direct)
 }
 
 // attemptTimeout bounds one check/checksum attempt on this source.
@@ -355,9 +430,12 @@ type ghRelease struct {
 	Assets      []ghAsset `json:"assets"`
 }
 
-// CheckLatestContext performs the check, in order: (a) the direct
-// github.com releases/latest redirect, (b) the releases.atom feed
-// through each mirror prefix, (c) the direct atom feed. Every source
+// CheckLatestContext performs the check, in order: (a) the
+// releases.atom feed through each mirror prefix (gh-proxy.com,
+// then gh-proxy.org), (b) the check-only version manifests
+// (jsDelivr, then JOVQO Pages), (c) the direct github.com
+// releases/latest redirect, (d) the direct atom feed.
+// Every source
 // failing yields StatusError with a per-source summary; every source
 // answering 404 yields StatusNoRelease. The route that answered is
 // in Result.Source. (A non-default APIURL switches to the legacy JSON
@@ -385,18 +463,23 @@ type releaseMeta struct {
 
 // checkAttempt is one metadata source in the check chain.
 type checkAttempt struct {
-	name   string // "direct", a mirror host, or "direct-atom"
-	url    string
-	mirror bool
-	atom   bool // false = releases/latest redirect, true = atom feed
+	name     string // "direct", a mirror/manifest host, or "direct-atom"
+	url      string
+	mirror   bool
+	atom     bool // releases.atom feed (mirrored or direct)
+	manifest bool // check-only {"version":"x.y.z"} manifest
 }
 
-// checkAttempts builds the ordered chain: direct latest redirect,
-// then mirrored atom feeds, then the direct atom feed. Mirror
-// prefixes follow the github.com-only rule (sourceCandidates), so a
-// non-GitHub AtomURL override stays direct-only unless mirrorAllURLs.
+// checkAttempts builds the ordered chain: mirrored atom feeds
+// first (gh-proxy.com, then gh-proxy.org), then the check-only
+// version manifests (jsDelivr, then JOVQO Pages), then the direct
+// latest redirect, then the direct atom feed. Mirror prefixes
+// follow the github.com-only rule (sourceCandidates), so a
+// non-GitHub AtomURL override stays direct-only unless
+// mirrorAllURLs; manifest URLs are fetched exactly as configured,
+// never mirror-prefixed.
 func (c *Client) checkAttempts() []checkAttempt {
-	attempts := []checkAttempt{{name: "direct", url: c.latestURL()}}
+	var attempts []checkAttempt
 	for _, cand := range c.sourceCandidates(c.atomURL()) {
 		if cand.mirror {
 			attempts = append(attempts, checkAttempt{
@@ -404,8 +487,31 @@ func (c *Client) checkAttempts() []checkAttempt {
 			})
 		}
 	}
+	seen := map[string]bool{}
+	for _, raw := range c.manifestURLs() {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || seen[raw] {
+			continue
+		}
+		seen[raw] = true
+		name := raw
+		if u, err := url.Parse(raw); err == nil && u.Host != "" {
+			name = u.Host
+		}
+		attempts = append(attempts, checkAttempt{name: name, url: raw, manifest: true})
+	}
+	attempts = append(attempts, checkAttempt{name: "direct", url: c.latestURL()})
 	attempts = append(attempts, checkAttempt{name: "direct-atom", url: c.atomURL(), atom: true})
 	return attempts
+}
+
+// checkAttemptTimeout bounds one check attempt: mirror 8s,
+// manifest at most 5s, direct 3s.
+func (c *Client) checkAttemptTimeout(att checkAttempt) time.Duration {
+	if att.manifest {
+		return c.manifestTimeout()
+	}
+	return c.attemptTimeout(att.mirror)
 }
 
 func (c *Client) checkLatestWeb(ctx context.Context, res Result) Result {
@@ -419,9 +525,12 @@ func (c *Client) checkLatestWeb(ctx context.Context, res Result) Result {
 		var meta releaseMeta
 		var code int
 		var err error
-		if att.atom {
+		switch {
+		case att.manifest:
+			meta, code, err = c.fetchManifest(ctx, att)
+		case att.atom:
 			meta, code, err = c.fetchAtom(ctx, att)
-		} else {
+		default:
 			meta, code, err = c.fetchLatestRedirect(ctx, att)
 		}
 		if err == nil {
@@ -489,7 +598,7 @@ func (c *Client) checkLatestWeb(ctx context.Context, res Result) Result {
 		return res
 	}
 	res.Status = StatusError
-	res.Error = "检查更新失败（直连与镜像均未成功）：" + strings.Join(failures, "; ")
+	res.Error = "检查更新失败（镜像、版本清单与直连均未成功）：" + strings.Join(failures, "; ")
 	return res
 }
 
@@ -522,7 +631,7 @@ func (c *Client) fetchLatestRedirect(ctx context.Context, att checkAttempt) (rel
 	if err := validateURL(att.url); err != nil {
 		return meta, 0, err
 	}
-	attemptCtx, cancel := context.WithTimeout(ctx, c.attemptTimeout(att.mirror))
+	attemptCtx, cancel := context.WithTimeout(ctx, c.checkAttemptTimeout(att))
 	defer cancel()
 	req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, att.url, nil)
 	if err != nil {
@@ -600,7 +709,7 @@ func (c *Client) fetchAtom(ctx context.Context, att checkAttempt) (releaseMeta, 
 	if err := validateURL(att.url); err != nil {
 		return meta, 0, err
 	}
-	attemptCtx, cancel := context.WithTimeout(ctx, c.attemptTimeout(att.mirror))
+	attemptCtx, cancel := context.WithTimeout(ctx, c.checkAttemptTimeout(att))
 	defer cancel()
 	req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, att.url, nil)
 	if err != nil {
@@ -643,11 +752,53 @@ func (c *Client) fetchAtom(ctx context.Context, att checkAttempt) (releaseMeta, 
 	return meta, resp.StatusCode, nil
 }
 
+// fetchManifest performs one check-only version-manifest attempt:
+// GET {"version":"x.y.z"} with a per-source timeout of at most 5s
+// and Proxy: nil (via httpClient, like every OTA request). It
+// reports only the version; notes/published stay empty and the
+// caller assembles the canonical asset URLs exactly as for the
+// redirect path. An empty or unparseable version is an error, so
+// the caller falls through to the next source.
+func (c *Client) fetchManifest(ctx context.Context, att checkAttempt) (releaseMeta, int, error) {
+	var meta releaseMeta
+	if err := validateURL(att.url); err != nil {
+		return meta, 0, err
+	}
+	attemptCtx, cancel := context.WithTimeout(ctx, c.checkAttemptTimeout(att))
+	defer cancel()
+	req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, att.url, nil)
+	if err != nil {
+		return meta, 0, err
+	}
+	req.Header.Set("User-Agent", c.userAgent())
+	req.Header.Set("Accept", "application/json")
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return meta, 0, fmt.Errorf("network error: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		return meta, resp.StatusCode, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	var manifest struct {
+		Version string `json:"version"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxManifestBytes)).Decode(&manifest); err != nil {
+		return meta, resp.StatusCode, fmt.Errorf("invalid version manifest: %w", err)
+	}
+	meta.tag = strings.TrimSpace(manifest.Version)
+	if meta.tag == "" {
+		return meta, resp.StatusCode, fmt.Errorf("version manifest has no version")
+	}
+	return meta, resp.StatusCode, nil
+}
+
 // checkLatestLegacyJSON is the pre-redirect check shape, kept only
 // for the APIURL test injection (local dummy servers): JSON release
-// metadata, falling back direct -> mirrors on network error, timeout
-// or HTTP 403/429/5xx (and confirming 404 across every source before
-// reporting no_release). Production never takes this path.
+// metadata, trying mirrors first and direct last, falling through
+// on network error, timeout or HTTP 403/429/5xx (and confirming 404
+// across every source before reporting no_release). Production never takes this path.
 func (c *Client) checkLatestLegacyJSON(ctx context.Context, res Result, api string) Result {
 	if err := validateURL(api); err != nil {
 		res.Status = StatusError
@@ -763,7 +914,7 @@ func (c *Client) checkLatestLegacyJSON(ctx context.Context, res Result, api stri
 		return res
 	}
 	res.Status = StatusError
-	res.Error = "检查更新失败（直连与镜像均未成功）：" + strings.Join(failures, "; ")
+	res.Error = "检查更新失败（镜像与直连均未成功）：" + strings.Join(failures, "; ")
 	return res
 }
 
@@ -896,9 +1047,9 @@ func (c *Client) downloadVerified(ctx context.Context, info Result, destDir stri
 	if err != nil {
 		return "", 0, 0, err
 	}
-	// The .sha256 file travels the same direct -> mirror chain. With
+	// The .sha256 file travels the same mirror -> direct chain. With
 	// an expected digest, only a .sha256 whose content equals it
-	// is accepted; without one, the first valid .sha256 (direct
+	// is accepted; without one, the first valid .sha256 (mirror
 	// preferred) is the expected hash. Either way a package is only
 	// accepted when its own hash equals that expected value.
 	expected, err := c.fetchExpectedHash(ctx, info.SHA256URL, name, digest)
@@ -976,13 +1127,18 @@ func (c *Client) downloadAttempt(ctx context.Context, cand sourceCandidate, part
 	req.Header.Set("User-Agent", c.userAgent())
 	// Downloads can be slow; use a generous overall timeout unless
 	// the caller set one, but bound the wait for response headers
-	// per source so a direct route that hangs before answering
-	// falls back to a mirror instead of stalling the update.
+	// per source (mirror 8s, direct 3s) so a route that hangs
+	// before answering falls through to the next source instead of
+	// stalling the update. Transport proxy stays nil (httpClient).
 	hc := c.httpClient()
+	if tr, ok := hc.Transport.(*http.Transport); ok {
+		clone := tr.Clone()
+		clone.Proxy = nil
+		clone.ResponseHeaderTimeout = c.attemptTimeout(cand.mirror)
+		hc.Transport = clone
+	}
 	if c == nil || c.HTTP == nil {
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.ResponseHeaderTimeout = c.attemptTimeout(cand.mirror)
-		hc = &http.Client{Timeout: 10 * time.Minute, Transport: tr}
+		hc.Timeout = 10 * time.Minute
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
@@ -1016,7 +1172,7 @@ func (c *Client) downloadAttempt(ctx context.Context, cand sourceCandidate, part
 var hexHashRe = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 
 // fetchExpectedHash reads the "<hex>  <filename>" checksum file via
-// the same direct -> mirror chain as the package. When digest (an
+// the same mirror -> direct chain as the package. When digest (an
 // expected hash from legacy metadata) is known, a source whose
 // .sha256 content differs
 // from it is rejected and the next source is tried; if no source
