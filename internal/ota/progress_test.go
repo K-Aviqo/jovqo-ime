@@ -51,7 +51,7 @@ func pkgServer(t *testing.T, pkg []byte, shaBody string, pkgHandler http.Handler
 	srv = httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return srv, Result{
-		Status: StatusUpdate, CurrentVersion: "1.1.1", LatestVersion: "9.9.9",
+		Status: StatusUpdate, CurrentVersion: "1.1.2", LatestVersion: "9.9.9",
 		AssetName: "pkg.zip", DownloadURL: srv.URL + "/dl/pkg.zip",
 		SHA256URL: srv.URL + "/dl/pkg.zip.sha256", Updatable: true,
 	}

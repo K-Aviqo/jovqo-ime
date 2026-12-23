@@ -12,6 +12,16 @@
 //     "<asset>.sha256" checksum file, verifies SHA-256 while streaming,
 //     and deletes the download on any mismatch. A release without the
 //     .sha256 asset is refused outright.
+//
+// Source fallback (for users in mainland China without a VPN, where
+// direct GitHub is slow and the unauthenticated API rate limit easily
+// returns 403): every GitHub URL (github.com / api.github.com only) is
+// tried direct first with a short timeout, then through the public
+// mirror prefixes in DefaultMirrorPrefixes, in order. The .sha256 file
+// uses the same chain, and when the Releases API reports an asset
+// digest ("sha256:<hex>") the downloaded file AND the .sha256 content
+// must both match it — mirrors are untrusted transport, verification
+// is never relaxed for them.
 //  4. Apply backs up the current files as "<name>.bak-ota-<timestamp>"
 //     and replaces them. On Windows the running exe and the TSF DLLs
 //     (loaded into other apps) cannot be overwritten in place, so Apply
@@ -57,6 +67,32 @@ const Repo = "K-Aviqo/jovqo-ime"
 // DefaultAPIURL is the GitHub "latest release" endpoint for Repo.
 const DefaultAPIURL = "https://api.github.com/repos/" + Repo + "/releases/latest"
 
+// DefaultMirrorPrefixes are public GitHub mirror prefixes tried, in
+// order, when a direct github.com / api.github.com request fails
+// (network error, timeout, HTTP 403/429/5xx). A mirror URL is the
+// prefix prepended to the full original URL, e.g.
+// "https://gh-proxy.com/https://api.github.com/repos/...". The first
+// two were verified reachable for both the API and release assets;
+// ghfast.top is kept as a last resort commonly used in mainland China.
+// Mirrors only ever carry the same URLs; SHA-256 verification (against
+// the .sha256 asset and, when present, the API asset digest) is
+// identical whichever source served the bytes.
+var DefaultMirrorPrefixes = []string{
+	"https://gh-proxy.com/",
+	"https://gh-proxy.org/",
+	"https://ghfast.top/",
+}
+
+// Per-attempt timeouts for the release check and the (small) checksum
+// fetch: direct GitHub gets a short leash so a blocked/slow direct
+// route falls back to a mirror quickly; mirrors get a little longer.
+// Package downloads are not bound by these (they can be large and
+// slow); they keep the generous download timeout and user cancel.
+const (
+	defaultDirectTimeout = 8 * time.Second
+	defaultMirrorTimeout = 15 * time.Second
+)
+
 // Status is the outcome of a latest-release check.
 type Status string
 
@@ -95,9 +131,18 @@ type Result struct {
 	AssetName      string `json:"asset_name,omitempty"`
 	DownloadURL    string `json:"download_url,omitempty"`
 	SHA256URL      string `json:"sha256_url,omitempty"`
-	PublishedAt    string `json:"published_at,omitempty"`
-	Updatable      bool   `json:"updatable"`
-	Error          string `json:"error,omitempty"`
+	// ExpectedSHA256 is the package asset's digest from the Releases
+	// API ("sha256:<hex>" parsed to bare lowercase hex), when GitHub
+	// reported one. DownloadVerified requires both the .sha256 file
+	// content and the downloaded package to match it.
+	ExpectedSHA256 string `json:"expected_sha256,omitempty"`
+	// Source names the route that served the release metadata:
+	// "direct" or a mirror host such as "gh-proxy.com". Empty when no
+	// source succeeded.
+	Source      string `json:"source,omitempty"`
+	PublishedAt string `json:"published_at,omitempty"`
+	Updatable   bool   `json:"updatable"`
+	Error       string `json:"error,omitempty"`
 }
 
 // Client queries a releases endpoint. The zero value is usable and
@@ -106,6 +151,19 @@ type Client struct {
 	APIURL    string
 	HTTP      *http.Client
 	UserAgent string
+	// MirrorPrefixes overrides DefaultMirrorPrefixes when non-nil
+	// (an empty slice disables mirror fallback entirely). Prefixes
+	// are only ever prepended to github.com / api.github.com URLs.
+	MirrorPrefixes []string
+	// DirectTimeout / MirrorTimeout bound one check or checksum
+	// attempt per source; zero means the defaults (8s / 15s).
+	DirectTimeout time.Duration
+	MirrorTimeout time.Duration
+
+	// mirrorAllURLs applies mirror prefixes to non-GitHub URLs too.
+	// Test-only: dummy servers run on loopback, which production
+	// rules deliberately never mirror.
+	mirrorAllURLs bool
 }
 
 func (c *Client) apiURL() string {
@@ -129,6 +187,76 @@ func (c *Client) userAgent() string {
 	return "JOVQO-IME-OTA"
 }
 
+// sourceCandidate is one route to the same logical URL: direct first,
+// then each mirror prefix in order.
+type sourceCandidate struct {
+	name   string // "direct" or the mirror host, e.g. "gh-proxy.com"
+	url    string
+	mirror bool
+}
+
+func (c *Client) mirrorPrefixes() []string {
+	if c != nil && c.MirrorPrefixes != nil {
+		return c.MirrorPrefixes
+	}
+	return DefaultMirrorPrefixes
+}
+
+// isGitHubURL reports whether raw is an HTTPS github.com or
+// api.github.com URL — the only URLs mirror prefixes may be added to.
+func isGitHubURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" {
+		return false
+	}
+	switch strings.ToLower(u.Hostname()) {
+	case "github.com", "api.github.com":
+		return true
+	}
+	return false
+}
+
+// sourceCandidates expands raw into the ordered fallback chain:
+// direct, then gh-proxy.com, gh-proxy.org, ghfast.top (or the
+// configured prefixes). Non-GitHub URLs stay direct-only.
+func (c *Client) sourceCandidates(raw string) []sourceCandidate {
+	cands := []sourceCandidate{{name: "direct", url: raw}}
+	if !isGitHubURL(raw) && (c == nil || !c.mirrorAllURLs) {
+		return cands
+	}
+	seen := map[string]bool{}
+	for _, prefix := range c.mirrorPrefixes() {
+		prefix = strings.TrimSpace(prefix)
+		if prefix == "" || seen[prefix] {
+			continue
+		}
+		seen[prefix] = true
+		if !strings.HasSuffix(prefix, "/") {
+			prefix += "/"
+		}
+		name := prefix
+		if u, err := url.Parse(prefix); err == nil && u.Host != "" {
+			name = u.Host
+		}
+		cands = append(cands, sourceCandidate{name: name, url: prefix + raw, mirror: true})
+	}
+	return cands
+}
+
+// attemptTimeout bounds one check/checksum attempt on this source.
+func (c *Client) attemptTimeout(mirror bool) time.Duration {
+	if mirror {
+		if c != nil && c.MirrorTimeout > 0 {
+			return c.MirrorTimeout
+		}
+		return defaultMirrorTimeout
+	}
+	if c != nil && c.DirectTimeout > 0 {
+		return c.DirectTimeout
+	}
+	return defaultDirectTimeout
+}
+
 // CheckLatest checks the official repository for a newer release than
 // currentVersion (e.g. config.Version). It never panics and never
 // invents a release: an unpublished repository yields StatusNoRelease.
@@ -144,6 +272,38 @@ func CheckLatestContext(ctx context.Context, currentVersion string) Result {
 type ghAsset struct {
 	Name string `json:"name"`
 	URL  string `json:"browser_download_url"`
+	// Digest is GitHub's own hash of the asset, "sha256:<hex>".
+	Digest string `json:"digest,omitempty"`
+}
+
+// parseAssetDigest converts an API asset digest to bare lowercase hex.
+// An absent digest yields ""; a present but malformed or non-SHA-256
+// digest is an error — never silently ignored, since ignoring it
+// would relax verification exactly when something looks off.
+func parseAssetDigest(digest string) (string, error) {
+	digest = strings.ToLower(strings.TrimSpace(digest))
+	if digest == "" {
+		return "", nil
+	}
+	hexPart, ok := strings.CutPrefix(digest, "sha256:")
+	if !ok || !hexHashRe.MatchString(hexPart) {
+		return "", fmt.Errorf("ota: unsupported asset digest %q; refusing to update", digest)
+	}
+	return hexPart, nil
+}
+
+// normalizeExpectedSHA256 accepts a bare hex hash or "sha256:<hex>"
+// (as stored in Result.ExpectedSHA256) and returns bare lowercase hex.
+func normalizeExpectedSHA256(s string) (string, error) {
+	s = strings.ToLower(strings.TrimSpace(s))
+	s = strings.TrimPrefix(s, "sha256:")
+	if s == "" {
+		return "", nil
+	}
+	if !hexHashRe.MatchString(s) {
+		return "", fmt.Errorf("ota: invalid expected SHA-256 %q; refusing to update", s)
+	}
+	return s, nil
 }
 
 type ghRelease struct {
@@ -155,7 +315,10 @@ type ghRelease struct {
 	Assets      []ghAsset `json:"assets"`
 }
 
-// CheckLatestContext performs the check against this client's endpoint.
+// CheckLatestContext performs the check against this client's
+// endpoint, falling back direct -> mirrors on network error, timeout
+// or HTTP 403/429/5xx (and confirming 404 across every source before
+// reporting no_release). The route that answered is in Result.Source.
 func (c *Client) CheckLatestContext(ctx context.Context, currentVersion string) Result {
 	res := Result{CurrentVersion: strings.TrimSpace(currentVersion)}
 	if _, err := parseVersion(res.CurrentVersion); err != nil {
@@ -169,95 +332,148 @@ func (c *Client) CheckLatestContext(ctx context.Context, currentVersion string) 
 		res.Error = err.Error()
 		return res
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, api, nil)
-	if err != nil {
+
+	cands := c.sourceCandidates(api)
+	var failures []string
+	all404 := len(cands) > 0
+	for _, cand := range cands {
+		if ctx.Err() != nil {
+			break
+		}
+		rel, code, err := c.fetchRelease(ctx, cand)
+		if err == nil {
+			if rel.Draft || rel.Prerelease || strings.TrimSpace(rel.TagName) == "" {
+				res.Status = StatusNoRelease
+				res.Source = cand.name
+				res.Error = "仓库尚无正式发布版本"
+				return res
+			}
+			latest := strings.TrimPrefix(strings.TrimSpace(rel.TagName), "v")
+			latest = strings.TrimPrefix(latest, "V")
+			if _, verr := parseVersion(latest); verr != nil {
+				// Garbage metadata from one source (e.g. a mirror
+				// error page parsed as JSON): try the next source.
+				all404 = false
+				failures = append(failures, fmt.Sprintf("%s: invalid release tag %q", cand.name, rel.TagName))
+				continue
+			}
+			res.Source = cand.name
+			res.LatestVersion = latest
+			res.Notes = truncateRunes(strings.TrimSpace(rel.Body), maxNotesRunes)
+			res.PublishedAt = rel.PublishedAt
+			if !IsNewer(latest, res.CurrentVersion) {
+				res.Status = StatusLatest
+				return res
+			}
+			res.Status = StatusUpdate
+			asset, ok := pickPackageAsset(rel.Assets)
+			if !ok {
+				res.Error = ErrNoAsset.Error()
+				return res
+			}
+			res.AssetName = asset.Name
+			res.DownloadURL = asset.URL
+			digest, derr := parseAssetDigest(asset.Digest)
+			if derr != nil {
+				res.Error = derr.Error()
+				return res
+			}
+			res.ExpectedSHA256 = digest
+			// The checksum asset must be the same-name
+			// "<asset>.sha256" file. A release without it is shown
+			// to the user but refused — even when a digest exists,
+			// the .sha256 content must still agree with it.
+			want := asset.Name + ".sha256"
+			for _, a := range rel.Assets {
+				if a.Name == want && a.URL != "" {
+					res.SHA256URL = a.URL
+					break
+				}
+			}
+			if res.SHA256URL == "" {
+				res.Error = ErrNoChecksum.Error()
+				return res
+			}
+			if err := validateURL(res.DownloadURL); err != nil {
+				res.Error = err.Error()
+				return res
+			}
+			if err := validateURL(res.SHA256URL); err != nil {
+				res.Error = err.Error()
+				return res
+			}
+			res.Updatable = true
+			return res
+		}
+
+		if code != http.StatusNotFound {
+			all404 = false
+		}
+		failures = append(failures, cand.name+": "+err.Error())
+		if ctx.Err() != nil {
+			break
+		}
+		// Retryable: network error / timeout (code 0), 404 (only to
+		// confirm no_release across all sources), 403/429 (rate
+		// limit), 5xx, and undecodable metadata (code 200). Any
+		// other HTTP status is a definitive answer: stop here.
+		if code != 0 && code != http.StatusOK && code != http.StatusNotFound &&
+			code != http.StatusForbidden && code != http.StatusTooManyRequests && code < 500 {
+			res.Status = StatusError
+			res.Error = "检查更新失败：" + strings.Join(failures, "; ")
+			return res
+		}
+	}
+
+	if ctx.Err() != nil {
 		res.Status = StatusError
-		res.Error = err.Error()
+		res.Error = "检查更新已取消：" + ctx.Err().Error()
 		return res
+	}
+	if all404 && len(failures) == len(cands) {
+		// GitHub returns 404 both for "no releases yet" and for a
+		// repository that does not exist / is not visible, and every
+		// source agreed. Report no_release honestly; never invent
+		// a version. A mix of 404 and other failures is an error,
+		// because absence could not be confirmed.
+		res.Status = StatusNoRelease
+		res.Error = "仓库尚无正式发布（所有来源均返回 404），暂无可更新版本"
+		return res
+	}
+	res.Status = StatusError
+	res.Error = "检查更新失败（直连与镜像均未成功）：" + strings.Join(failures, "; ")
+	return res
+}
+
+// fetchRelease performs one check attempt against one source with a
+// per-source timeout. It returns the HTTP status code (0 for network
+// errors) alongside any error so the caller can decide on fallback.
+func (c *Client) fetchRelease(ctx context.Context, cand sourceCandidate) (ghRelease, int, error) {
+	var rel ghRelease
+	if err := validateURL(cand.url); err != nil {
+		return rel, 0, err
+	}
+	attemptCtx, cancel := context.WithTimeout(ctx, c.attemptTimeout(cand.mirror))
+	defer cancel()
+	req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, cand.url, nil)
+	if err != nil {
+		return rel, 0, err
 	}
 	req.Header.Set("User-Agent", c.userAgent())
 	req.Header.Set("Accept", "application/vnd.github+json")
-
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
-		res.Status = StatusError
-		res.Error = "network error: " + err.Error()
-		return res
+		return rel, 0, fmt.Errorf("network error: %w", err)
 	}
 	defer resp.Body.Close()
-
-	switch {
-	case resp.StatusCode == http.StatusNotFound:
-		// GitHub returns 404 both for "no releases yet" and for a
-		// repository that does not exist / is not visible. Report it
-		// honestly as no_release; do not fabricate a version.
-		res.Status = StatusNoRelease
-		res.Error = "仓库尚无正式发布（GitHub 返回 404），暂无可更新版本"
-		return res
-	case resp.StatusCode != http.StatusOK:
-		res.Status = StatusError
-		res.Error = fmt.Sprintf("GitHub API returned HTTP %d", resp.StatusCode)
-		return res
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		return rel, resp.StatusCode, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-
-	var rel ghRelease
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&rel); err != nil {
-		res.Status = StatusError
-		res.Error = "invalid release metadata: " + err.Error()
-		return res
+		return rel, resp.StatusCode, fmt.Errorf("invalid release metadata: %w", err)
 	}
-	if rel.Draft || rel.Prerelease || strings.TrimSpace(rel.TagName) == "" {
-		res.Status = StatusNoRelease
-		res.Error = "仓库尚无正式发布版本"
-		return res
-	}
-	latest := strings.TrimPrefix(strings.TrimSpace(rel.TagName), "v")
-	latest = strings.TrimPrefix(latest, "V")
-	if _, err := parseVersion(latest); err != nil {
-		res.Status = StatusError
-		res.Error = fmt.Sprintf("invalid release tag %q", rel.TagName)
-		return res
-	}
-	res.LatestVersion = latest
-	res.Notes = truncateRunes(strings.TrimSpace(rel.Body), maxNotesRunes)
-	res.PublishedAt = rel.PublishedAt
-
-	if !IsNewer(latest, res.CurrentVersion) {
-		res.Status = StatusLatest
-		return res
-	}
-	res.Status = StatusUpdate
-
-	asset, ok := pickPackageAsset(rel.Assets)
-	if !ok {
-		res.Error = ErrNoAsset.Error()
-		return res
-	}
-	res.AssetName = asset.Name
-	res.DownloadURL = asset.URL
-	// The checksum asset must be the same-name "<asset>.sha256" file.
-	// A release without it is shown to the user but refused.
-	want := asset.Name + ".sha256"
-	for _, a := range rel.Assets {
-		if a.Name == want && a.URL != "" {
-			res.SHA256URL = a.URL
-			break
-		}
-	}
-	if res.SHA256URL == "" {
-		res.Error = ErrNoChecksum.Error()
-		return res
-	}
-	if err := validateURL(res.DownloadURL); err != nil {
-		res.Error = err.Error()
-		return res
-	}
-	if err := validateURL(res.SHA256URL); err != nil {
-		res.Error = err.Error()
-		return res
-	}
-	res.Updatable = true
-	return res
+	return rel, resp.StatusCode, nil
 }
 
 // pickPackageAsset prefers the Windows x64 zip package (exe + TSF DLLs),
@@ -354,7 +570,16 @@ func (c *Client) downloadVerified(ctx context.Context, info Result, destDir stri
 		return "", 0, 0, fmt.Errorf("ota: unsupported package asset %q", name)
 	}
 
-	expected, err := c.fetchExpectedHash(ctx, info.SHA256URL, name)
+	digest, err := normalizeExpectedSHA256(info.ExpectedSHA256)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	// The .sha256 file travels the same direct -> mirror chain. With
+	// an API digest, only a .sha256 whose content equals the digest
+	// is accepted; without one, the first valid .sha256 (direct
+	// preferred) is the expected hash. Either way a package is only
+	// accepted when its own hash equals that expected value.
+	expected, err := c.fetchExpectedHash(ctx, info.SHA256URL, name, digest)
 	if err != nil {
 		return "", 0, 0, err
 	}
@@ -366,76 +591,166 @@ func (c *Client) downloadVerified(ctx context.Context, info Result, destDir stri
 	final := filepath.Join(destDir, name)
 	_ = os.Remove(partial)
 
-	emit(onProgress, Progress{Stage: StageDownloading, Version: info.LatestVersion, ETASeconds: -1, Cancellable: true})
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, info.DownloadURL, nil)
+	// Try each source in order; a failed, interrupted or
+	// hash-mismatching download is deleted and re-downloaded from
+	// the next source (progress resets to zero on a source switch).
+	// Cancellation stops the whole chain immediately.
+	var failures []string
+	var lastWritten, lastTotal int64
+	sawMismatch := false
+	for _, cand := range c.sourceCandidates(info.DownloadURL) {
+		if ctx.Err() != nil {
+			_ = os.Remove(partial)
+			return "", lastWritten, lastTotal, ctx.Err()
+		}
+		emit(onProgress, Progress{Stage: StageDownloading, Version: info.LatestVersion,
+			Source: cand.name, ETASeconds: -1, Cancellable: true})
+		written, total, gotHash, derr := c.downloadAttempt(ctx, cand, partial, info, onProgress)
+		lastWritten, lastTotal = written, total
+		if derr != nil {
+			_ = os.Remove(partial)
+			failures = append(failures, cand.name+": "+derr.Error())
+			if ctx.Err() != nil {
+				return "", lastWritten, lastTotal, ctx.Err()
+			}
+			continue
+		}
+		lastTotal = written
+		emit(onProgress, Progress{Stage: StageVerifying, Version: info.LatestVersion, Source: cand.name,
+			Downloaded: written, Total: written, Percent: 100, ETASeconds: -1, Cancellable: true})
+		if gotHash != expected {
+			_ = os.Remove(partial)
+			sawMismatch = true
+			failures = append(failures, cand.name+": SHA-256 mismatch, download deleted")
+			continue
+		}
+		_ = os.Remove(final)
+		if err := os.Rename(partial, final); err != nil {
+			_ = os.Remove(partial)
+			return "", written, written, err
+		}
+		return final, written, written, nil
+	}
+	if sawMismatch {
+		return "", lastWritten, lastTotal,
+			fmt.Errorf("%w (%s)", ErrChecksumMismatch, strings.Join(failures, "; "))
+	}
+	return "", lastWritten, lastTotal,
+		fmt.Errorf("ota: download failed from all sources: %s", strings.Join(failures, "; "))
+}
+
+// downloadAttempt streams one source's package into partial (truncated
+// first) while hashing it. It returns bytes written, the announced
+// total, and the hex SHA-256 of what arrived. The caller deletes
+// partial on any error or mismatch.
+func (c *Client) downloadAttempt(ctx context.Context, cand sourceCandidate, partial string, info Result, onProgress ProgressFunc) (int64, int64, string, error) {
+	if err := validateURL(cand.url); err != nil {
+		return 0, 0, "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cand.url, nil)
 	if err != nil {
-		return "", 0, 0, err
+		return 0, 0, "", err
 	}
 	req.Header.Set("User-Agent", c.userAgent())
-	// Downloads can be slow; use a generous timeout unless caller set one.
+	// Downloads can be slow; use a generous overall timeout unless
+	// the caller set one, but bound the wait for response headers
+	// per source so a direct route that hangs before answering
+	// falls back to a mirror instead of stalling the update.
 	hc := c.httpClient()
 	if c == nil || c.HTTP == nil {
-		hc = &http.Client{Timeout: 10 * time.Minute}
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.ResponseHeaderTimeout = c.attemptTimeout(cand.mirror)
+		hc = &http.Client{Timeout: 10 * time.Minute, Transport: tr}
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
-		return "", 0, 0, fmt.Errorf("ota: download failed: %w", err)
+		return 0, 0, "", fmt.Errorf("download failed: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", 0, 0, fmt.Errorf("ota: download returned HTTP %d", resp.StatusCode)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		return 0, 0, "", fmt.Errorf("download returned HTTP %d", resp.StatusCode)
 	}
-
 	f, err := os.OpenFile(partial, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
-		return "", 0, 0, err
+		return 0, 0, "", err
 	}
 	h := sha256.New()
-	pw := newProgressWriter(onProgress, info.LatestVersion, resp.ContentLength)
+	pw := newProgressWriter(onProgress, info.LatestVersion, resp.ContentLength, cand.name)
 	written, copyErr := io.Copy(io.MultiWriter(f, h, pw), io.LimitReader(resp.Body, maxPackageBytes+1))
 	pw.finish()
 	closeErr := f.Close()
-	if copyErr != nil || closeErr != nil || written > maxPackageBytes {
-		_ = os.Remove(partial)
-		if written > maxPackageBytes {
-			return "", written, pw.total, fmt.Errorf("ota: package exceeds %d bytes; download deleted", maxPackageBytes)
-		}
-		if copyErr != nil {
-			return "", written, pw.total, fmt.Errorf("ota: download failed: %w", copyErr)
-		}
-		return "", written, pw.total, closeErr
+	switch {
+	case written > maxPackageBytes:
+		return written, pw.total, "", fmt.Errorf("package exceeds %d bytes; download deleted", maxPackageBytes)
+	case copyErr != nil:
+		return written, pw.total, "", fmt.Errorf("download failed: %w", copyErr)
+	case closeErr != nil:
+		return written, pw.total, "", closeErr
 	}
-	emit(onProgress, Progress{Stage: StageVerifying, Version: info.LatestVersion,
-		Downloaded: written, Total: written, Percent: 100, ETASeconds: -1, Cancellable: true})
-	if hex.EncodeToString(h.Sum(nil)) != expected {
-		_ = os.Remove(partial)
-		return "", written, written, ErrChecksumMismatch
-	}
-	_ = os.Remove(final)
-	if err := os.Rename(partial, final); err != nil {
-		_ = os.Remove(partial)
-		return "", written, written, err
-	}
-	return final, written, written, nil
+	return written, pw.total, hex.EncodeToString(h.Sum(nil)), nil
 }
 
 var hexHashRe = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 
-// fetchExpectedHash reads a "<hex>  <filename>" checksum file. If the
-// file names a file, it must name the package being downloaded.
-func (c *Client) fetchExpectedHash(ctx context.Context, shaURL, assetName string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, shaURL, nil)
+// fetchExpectedHash reads the "<hex>  <filename>" checksum file via
+// the same direct -> mirror chain as the package. When digest (the
+// API asset digest) is known, a source whose .sha256 content differs
+// from it is rejected and the next source is tried; if no source
+// agrees with the digest the update is refused. Without a digest the
+// first valid .sha256 wins. No valid checksum from any source means
+// refusal — verification is never skipped.
+func (c *Client) fetchExpectedHash(ctx context.Context, shaURL, assetName, digest string) (string, error) {
+	var failures []string
+	sawDigestMismatch := false
+	for _, cand := range c.sourceCandidates(shaURL) {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		hash, err := c.fetchChecksumAttempt(ctx, cand, assetName)
+		if err != nil {
+			failures = append(failures, cand.name+": "+err.Error())
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			continue
+		}
+		if digest != "" && hash != digest {
+			sawDigestMismatch = true
+			failures = append(failures, cand.name+": .sha256 content does not match release digest")
+			continue
+		}
+		return hash, nil
+	}
+	if sawDigestMismatch {
+		return "", fmt.Errorf("%w: .sha256 content does not match release digest (%s)",
+			ErrChecksumMismatch, strings.Join(failures, "; "))
+	}
+	return "", fmt.Errorf("ota: checksum download failed from all sources: %s",
+		strings.Join(failures, "; "))
+}
+
+// fetchChecksumAttempt fetches and parses one source's .sha256 file.
+// If the file names a file, it must name the package being downloaded.
+func (c *Client) fetchChecksumAttempt(ctx context.Context, cand sourceCandidate, assetName string) (string, error) {
+	if err := validateURL(cand.url); err != nil {
+		return "", err
+	}
+	attemptCtx, cancel := context.WithTimeout(ctx, c.attemptTimeout(cand.mirror))
+	defer cancel()
+	req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, cand.url, nil)
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("User-Agent", c.userAgent())
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
-		return "", fmt.Errorf("ota: checksum download failed: %w", err)
+		return "", fmt.Errorf("checksum download failed: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("ota: checksum download returned HTTP %d", resp.StatusCode)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		return "", fmt.Errorf("checksum download returned HTTP %d", resp.StatusCode)
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxChecksumBytes))
 	if err != nil {
@@ -443,12 +758,12 @@ func (c *Client) fetchExpectedHash(ctx context.Context, shaURL, assetName string
 	}
 	fields := strings.Fields(string(raw))
 	if len(fields) == 0 || !hexHashRe.MatchString(fields[0]) {
-		return "", fmt.Errorf("ota: checksum file does not contain a SHA-256 hash; refusing to update")
+		return "", fmt.Errorf("checksum file does not contain a SHA-256 hash; refusing to update")
 	}
 	if len(fields) > 1 {
 		named := filepath.Base(strings.TrimPrefix(fields[1], "*"))
 		if named != assetName {
-			return "", fmt.Errorf("ota: checksum file is for %q, not %q; refusing to update", named, assetName)
+			return "", fmt.Errorf("checksum file is for %q, not %q; refusing to update", named, assetName)
 		}
 	}
 	return strings.ToLower(fields[0]), nil

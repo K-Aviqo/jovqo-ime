@@ -1,7 +1,7 @@
 @echo off
 chcp 65001 >nul
 setlocal enabledelayedexpansion
-title JOVQO 中文输入法 v1.1.1 · Windows TSF 系统级安装向导 (JOVQO)
+title JOVQO 中文输入法 v1.1.2 · Windows TSF 系统级安装向导 (JOVQO)
 
 :: Auto-elevate to Administrator (required for COM/TSF HKLM registration & Program Files install)
 net session >nul 2>&1
@@ -12,7 +12,7 @@ if %errorlevel% neq 0 (
 )
 
 echo ============================================================
-echo   JOVQO 中文输入法 v1.1.1 · Windows TSF 系统级输入法
+echo   JOVQO 中文输入法 v1.1.2 · Windows TSF 系统级输入法
 echo   母品牌: JOVQO   ^|   JOVQO   ^|   深绿
 echo   默认策略: 零遥测 · 云候选默认关闭 · 开机自启默认不开启
 echo ============================================================

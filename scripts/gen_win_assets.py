@@ -143,12 +143,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName",      "JOVQO"
       VALUE "FileDescription",  "JOVQO Chinese IME Engine & TSF Studio ( Pine Green + Gold) - Author K"
-      VALUE "FileVersion",      "1.1.1.0"
+      VALUE "FileVersion",      "1.1.2.0"
       VALUE "InternalName",     "JOVQO-IME"
       VALUE "LegalCopyright",   "Copyright (C) 2026 JOVQO / Author K (GPL-3.0-or-later)"
       VALUE "OriginalFilename", "JOVQO-IME.exe"
       VALUE "ProductName",      "JOVQO Chinese IME (TSF)"
-      VALUE "ProductVersion",   "1.1.1.0"
+      VALUE "ProductVersion",   "1.1.2.0"
     END
   END
   BLOCK "VarFileInfo"

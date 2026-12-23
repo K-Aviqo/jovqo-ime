@@ -34,8 +34,12 @@ const (
 // once backup/install starts the update runs to completion (or rolls
 // back) so it can never leave a half-replaced install.
 type Progress struct {
-	Stage       Stage   `json:"stage"`
-	Version     string  `json:"version,omitempty"`
+	Stage   Stage  `json:"stage"`
+	Version string `json:"version,omitempty"`
+	// Source is the download route ("direct" or a mirror host such
+	// as "gh-proxy.com"); it changes when a failed download falls
+	// back to the next source and progress resets to zero.
+	Source      string  `json:"source,omitempty"`
 	Downloaded  int64   `json:"downloaded"`
 	Total       int64   `json:"total"`
 	Percent     float64 `json:"percent"`
@@ -93,6 +97,7 @@ func NewTracker() *Tracker {
 func (t *Tracker) Begin(version string, cancel context.CancelFunc) {
 	t.mu.Lock()
 	t.cancel = cancel
+	t.cur = Progress{Stage: StageIdle, ETASeconds: -1} // no stale version/source from a prior run
 	t.mu.Unlock()
 	t.Report(Progress{Stage: StageChecking, Version: version, ETASeconds: -1, Cancellable: true})
 }
@@ -122,9 +127,12 @@ func (t *Tracker) Report(p Progress) {
 	}
 	p.UpdatedAt = now().UTC().Format(time.RFC3339)
 	t.mu.Lock()
-	// Keep the target version across stage reports that omit it.
+	// Keep the target version/source across stage reports that omit them.
 	if p.Version == "" {
 		p.Version = t.cur.Version
+	}
+	if p.Source == "" {
+		p.Source = t.cur.Source
 	}
 	t.cur = p
 	if !p.Active() {
@@ -160,6 +168,7 @@ func (t *Tracker) Cancel() bool {
 type progressWriter struct {
 	fn         ProgressFunc
 	version    string
+	source     string
 	total      int64
 	downloaded int64
 	start      time.Time
@@ -169,10 +178,10 @@ type progressWriter struct {
 	now        func() time.Time
 }
 
-func newProgressWriter(fn ProgressFunc, version string, total int64) *progressWriter {
+func newProgressWriter(fn ProgressFunc, version string, total int64, source string) *progressWriter {
 	now := time.Now
 	t := now()
-	return &progressWriter{fn: fn, version: version, total: total, start: t, lastAt: t, now: now}
+	return &progressWriter{fn: fn, version: version, source: source, total: total, start: t, lastAt: t, now: now}
 }
 
 func (w *progressWriter) Write(p []byte) (int, error) {
@@ -220,6 +229,7 @@ func (w *progressWriter) maybeReport(force bool) {
 	w.fn(Progress{
 		Stage:       StageDownloading,
 		Version:     w.version,
+		Source:      w.source,
 		Downloaded:  w.downloaded,
 		Total:       total,
 		Percent:     percentOf(w.downloaded, total),
