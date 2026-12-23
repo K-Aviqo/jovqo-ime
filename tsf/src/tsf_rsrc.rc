@@ -1,8 +1,8 @@
 1 ICON "../../assets/jovqo.ico"
 
 1 VERSIONINFO
-FILEVERSION     1,1,5,0
-PRODUCTVERSION  1,1,5,0
+FILEVERSION     1,1,6,0
+PRODUCTVERSION  1,1,6,0
 FILEOS          0x00040004
 FILETYPE        0x00000002
 BEGIN
@@ -12,12 +12,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName",      "JOVQO"
       VALUE "FileDescription",  "JOVQO Chinese IME TSF Text Input Processor - Author K"
-      VALUE "FileVersion",      "1.1.5.0"
+      VALUE "FileVersion",      "1.1.6.0"
       VALUE "InternalName",     "JOVQO-TSF"
       VALUE "LegalCopyright",   "Copyright (C) 2026 JOVQO / Author K (GPL-3.0-or-later)"
       VALUE "OriginalFilename", "JOVQO-TSF.dll"
       VALUE "ProductName",      "JOVQO Chinese IME (TSF)"
-      VALUE "ProductVersion",   "1.1.5.0"
+      VALUE "ProductVersion",   "1.1.6.0"
     END
   END
   BLOCK "VarFileInfo"

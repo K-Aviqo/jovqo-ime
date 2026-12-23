@@ -349,9 +349,12 @@ func TestSourceCandidatesOrderAndGitHubOnly(t *testing.T) {
 	}
 
 	dl := "https://github.com/K-Aviqo/jovqo-ime/releases/download/v1.1.3/" + mirrorAsset
-	if got := c.sourceCandidates(dl); len(got) != 3 || got[0].url != "https://gh-proxy.com/"+dl ||
-		got[1].url != "https://gh-proxy.org/"+dl ||
-		got[2].name != "direct" || got[2].url != dl {
+	if got := c.sourceCandidates(dl); len(got) != 4 ||
+		got[0].name != "r2" ||
+		got[0].url != "https://jovqo.pages.dev/ota/files/jovqo-ime/1.1.3/"+mirrorAsset ||
+		got[1].url != "https://gh-proxy.com/"+dl ||
+		got[2].url != "https://gh-proxy.org/"+dl ||
+		got[3].name != "direct" || got[3].url != dl {
 		t.Errorf("github.com download candidates wrong: %+v", got)
 	}
 	for _, raw := range []string{
@@ -382,9 +385,9 @@ func atomFeedXML(tag, title, content, updated string) string {
 		`<content type="html">` + content + `</content></entry></feed>`
 }
 
-// The check chain is: mirrored atom feeds (gh-proxy.com, then
-// gh-proxy.org), check-only version manifests (jsDelivr, then
-// JOVQO Pages), direct releases/latest redirect, direct atom.
+// The check chain is: R2 manifest, mirrored atom feeds
+// (gh-proxy.com, then gh-proxy.org), check-only version manifest
+// (jsDelivr), direct releases/latest redirect, direct atom.
 // Mirrors never carry the latest page; manifests are never
 // mirror-prefixed and never appear in the download chain.
 func TestCheckAttemptsOrder(t *testing.T) {
@@ -396,7 +399,9 @@ func TestCheckAttemptsOrder(t *testing.T) {
 	}
 	wantManifests := []string{
 		"https://cdn.jsdelivr.net/gh/K-Aviqo/jovqo-ime@main/ota.json",
-		"https://jovqo.pages.dev/ota/jovqo-ime.json",
+	}
+	if DefaultR2ManifestURL != "https://jovqo.pages.dev/ota/jovqo-ime.json" {
+		t.Fatalf("DefaultR2ManifestURL = %q", DefaultR2ManifestURL)
 	}
 	if len(DefaultManifestURLs) != len(wantManifests) {
 		t.Fatalf("DefaultManifestURLs = %v, want %v", DefaultManifestURLs, wantManifests)
@@ -408,10 +413,10 @@ func TestCheckAttemptsOrder(t *testing.T) {
 	}
 	attempts := (&Client{}).checkAttempts()
 	want := []checkAttempt{
+		{name: "r2", url: DefaultR2ManifestURL, r2: true},
 		{name: "gh-proxy.com", url: "https://gh-proxy.com/" + DefaultAtomURL, mirror: true, atom: true},
 		{name: "gh-proxy.org", url: "https://gh-proxy.org/" + DefaultAtomURL, mirror: true, atom: true},
 		{name: "cdn.jsdelivr.net", url: wantManifests[0], manifest: true},
-		{name: "jovqo.pages.dev", url: wantManifests[1], manifest: true},
 		{name: "direct", url: DefaultLatestURL},
 		{name: "direct-atom", url: DefaultAtomURL, atom: true},
 	}
@@ -435,9 +440,10 @@ func TestCheckAttemptsOrder(t *testing.T) {
 			t.Errorf("manifest leaked into download chain: %+v", cand)
 		}
 	}
-	// Empty ManifestURLs disables the fallback (mirrors -> direct).
+	// Empty ManifestURLs disables the check-only fallback (R2 and
+	// mirrors remain).
 	noManifest := (&Client{ManifestURLs: []string{}}).checkAttempts()
-	if len(noManifest) != 4 || noManifest[2].name != "direct" {
+	if len(noManifest) != 5 || noManifest[0].name != "r2" || noManifest[3].name != "direct" {
 		t.Errorf("manifests disabled: attempts = %+v", noManifest)
 	}
 }
@@ -718,19 +724,21 @@ func TestMirrorChainRegression(t *testing.T) {
 	if attempts[len(attempts)-2].name != "direct" || attempts[len(attempts)-1].name != "direct-atom" {
 		t.Errorf("direct latest/atom must close the check chain: %+v", attempts)
 	}
-	// Mirror atoms first, then the two manifests, then direct.
+	// R2 manifest first, then mirror atoms, then the check-only
+	// manifest, then direct.
 	if len(attempts) != 6 {
-		t.Fatalf("check chain = %+v, want 2 mirrors + 2 manifests + direct + direct-atom", attempts)
+		t.Fatalf("check chain = %+v, want r2 + 2 mirrors + manifest + direct + direct-atom", attempts)
 	}
-	for _, att := range attempts[:2] {
+	if !attempts[0].r2 || attempts[0].url != DefaultR2ManifestURL {
+		t.Errorf("R2 manifest attempt must come first: %+v", attempts)
+	}
+	for _, att := range attempts[1:3] {
 		if !att.mirror || !att.atom || att.manifest {
-			t.Errorf("mirror atom attempts must come first: %+v", attempts)
+			t.Errorf("mirror atom attempts must follow R2: %+v", attempts)
 		}
 	}
-	for _, att := range attempts[2:4] {
-		if !att.manifest || att.mirror || att.atom {
-			t.Errorf("manifest attempts must follow mirrors, before direct: %+v", attempts)
-		}
+	if att := attempts[3]; !att.manifest || att.mirror || att.atom {
+		t.Errorf("manifest attempt must follow mirrors, before direct: %+v", attempts)
 	}
 	if defaultDirectTimeout != 3*time.Second || defaultMirrorTimeout != 8*time.Second ||
 		defaultManifestTimeout != 5*time.Second {

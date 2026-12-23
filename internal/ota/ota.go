@@ -16,19 +16,23 @@
 //     .sha256 asset is refused outright.
 //
 // Source order (for users in mainland China without a VPN, where
-// direct GitHub times out): mirrors first, direct last. The check
-// reads the releases.atom feed through the public mirror prefixes in
+// direct GitHub times out): R2 first, mirrors next, direct last.
+// The check first reads the R2 manifest
+// (https://jovqo.pages.dev/ota/jovqo-ime.json, fields
+// version/asset/sha256/size/notes, strictly validated), then the
+// releases.atom feed through the public mirror prefixes in
 // DefaultMirrorPrefixes (gh-proxy.com, then gh-proxy.org), then —
-// check only — the version manifests in DefaultManifestURLs
-// (jsDelivr, then the JOVQO Pages site), then the direct github.com
-// releases/latest redirect (mirrors cannot proxy that page redirect,
-// so it is never mirrored), then the direct atom feed. Manifests
-// only ever report a version number; they never carry the package
-// or its checksum. The package and its .sha256 file use the same
-// mirror -> direct chain (github.com URLs only). There is no API
-// asset digest on this path,
-// so the same-name .sha256 file is the mandatory checksum — mirrors
-// are untrusted transport, verification is never relaxed for them.
+// check only — the version manifest in DefaultManifestURLs
+// (jsDelivr), then the direct github.com releases/latest redirect
+// (mirrors cannot proxy that page redirect, so it is never
+// mirrored), then the direct atom feed. The package and its
+// .sha256 file use the same R2 files -> mirror -> direct chain
+// (https://jovqo.pages.dev/ota/files/jovqo-ime/<version>/<asset>).
+// An R2 manifest's sha256 is enforced three-way (manifest, .sha256
+// file, downloaded package); on other paths there is no API asset
+// digest, so the same-name .sha256 file is the mandatory checksum —
+// R2 and mirrors are untrusted transport, verification is never
+// relaxed for them.
 // OTA requests never use an environment/system proxy (Proxy: nil):
 // a stale proxy variable must not break updates without a VPN.
 //  4. Apply backs up the current files as "<name>.bak-ota-<timestamp>"
@@ -107,19 +111,28 @@ var DefaultMirrorPrefixes = []string{
 	"https://gh-proxy.org/",
 }
 
+// DefaultR2BaseURL is the own-CDN (R2 via the JOVQO Pages site) OTA
+// root: the check manifest is DefaultR2ManifestURL and package files
+// live at DefaultR2BaseURL + "/files/jovqo-ime/<version>/<asset>".
+const DefaultR2BaseURL = "https://jovqo.pages.dev/ota"
+
+// DefaultR2ManifestURL is tried FIRST by the release check. It
+// serves {version, asset, sha256, size, notes} and is strictly
+// validated; an invalid or legacy version-only manifest falls
+// through to the mirror chain.
+const DefaultR2ManifestURL = DefaultR2BaseURL + "/jovqo-ime.json"
+
 // DefaultManifestURLs are check-only version-manifest fallbacks,
-// tried in order after every mirror atom feed fails and before any
-// direct github.com request. Each serves {"version":"x.y.z"} (the
-// repository-root ota.json, via jsDelivr's GitHub CDN and via the
-// JOVQO Pages site). A manifest only reports the newest version
-// number — it carries no notes, package or checksum, so downloads
-// still travel the mirror -> direct chain and SHA-256 verification
-// is unchanged. A stale manifest can only be reached when the
-// mirrors are already unreachable, and its version is still
-// compared against the running version before anything is offered.
+// tried in order after the R2 manifest and every mirror atom feed
+// fail and before any direct github.com request. Each serves
+// {"version":"x.y.z"} (the repository-root ota.json via jsDelivr's
+// GitHub CDN; the Pages copy is the R2 manifest, already tried
+// first, so it is not repeated here). A check-only manifest only
+// reports the newest version number — downloads still try R2 files
+// first, then the mirror -> direct chain, and SHA-256 verification
+// is unchanged.
 var DefaultManifestURLs = []string{
 	"https://cdn.jsdelivr.net/gh/K-Aviqo/jovqo-ime@main/ota.json",
-	"https://jovqo.pages.dev/ota/jovqo-ime.json",
 }
 
 // Per-attempt timeouts for the release check and the (small) checksum
@@ -181,6 +194,15 @@ type Result struct {
 	// DownloadVerified requires both the .sha256 file content and
 	// the downloaded package to match it.
 	ExpectedSHA256 string `json:"expected_sha256,omitempty"`
+	// Size is the package size in bytes from the R2 manifest (0 when
+	// unknown, e.g. the mirror/redirect check paths).
+	Size int64 `json:"size,omitempty"`
+	// FallbackDownloadURL / FallbackSHA256URL carry the canonical
+	// GitHub URLs when DownloadURL/SHA256URL point at R2 files, so
+	// DownloadVerified can fall back R2 -> gh-proxy.com ->
+	// gh-proxy.org -> direct.
+	FallbackDownloadURL string `json:"fallback_download_url,omitempty"`
+	FallbackSHA256URL   string `json:"fallback_sha256_url,omitempty"`
 	// Source names the route that served the release metadata:
 	// "direct" (releases/latest redirect), a mirror host such as
 	// "gh-proxy.com" (atom feed), a manifest host such as
@@ -212,10 +234,19 @@ type Client struct {
 	// only). Prefixes are only ever prepended to github.com URLs.
 	MirrorPrefixes []string
 	// ManifestURLs overrides DefaultManifestURLs when non-nil (an
-	// empty slice disables the check-only manifest fallback,
-	// leaving mirrors -> direct). Manifests are only consulted by
-	// the release check, after every mirror fails.
+	// empty slice disables the check-only manifest fallback).
+	// Manifests are only consulted by the release check, after the
+	// R2 manifest and every mirror fail.
 	ManifestURLs []string
+	// R2ManifestURL overrides DefaultR2ManifestURL (tests point it
+	// at a dummy server). R2BaseURL overrides DefaultR2BaseURL for
+	// deriving R2 file URLs. NoR2 disables the whole R2 head.
+	// With LatestURL/AtomURL overridden (dummy servers) and no
+	// explicit R2 override, no R2 request is made — a dummy check
+	// must never leak to the real CDN.
+	R2ManifestURL string
+	R2BaseURL     string
+	NoR2          bool
 	// DirectTimeout / MirrorTimeout bound one check or checksum
 	// attempt per source; zero means the defaults (3s / 8s).
 	DirectTimeout time.Duration
@@ -310,6 +341,90 @@ func (c *Client) manifestURLs() []string {
 	return DefaultManifestURLs
 }
 
+// r2ManifestURL returns the R2 manifest to try first, or "" when the
+// R2 head is off (NoR2, or dummy LatestURL/AtomURL overrides without
+// an explicit R2 override).
+func (c *Client) r2ManifestURL() string {
+	if c != nil && c.NoR2 {
+		return ""
+	}
+	if c != nil && c.R2ManifestURL != "" {
+		return c.R2ManifestURL
+	}
+	if c != nil && c.R2BaseURL != "" {
+		return strings.TrimSuffix(c.R2BaseURL, "/") + "/jovqo-ime.json"
+	}
+	if c != nil && (c.LatestURL != "" || c.AtomURL != "") {
+		return ""
+	}
+	return DefaultR2ManifestURL
+}
+
+// r2BaseURL returns the base for deriving R2 file URLs, or "" when
+// derivation is off (same dummy-isolation rule as r2ManifestURL).
+func (c *Client) r2BaseURL() string {
+	if c != nil && c.NoR2 {
+		return ""
+	}
+	if c != nil && c.R2BaseURL != "" {
+		return strings.TrimSuffix(c.R2BaseURL, "/")
+	}
+	if c != nil && c.R2ManifestURL != "" {
+		if u, err := url.Parse(c.R2ManifestURL); err == nil && u.Host != "" {
+			return u.Scheme + "://" + u.Host + "/ota"
+		}
+		return ""
+	}
+	if c != nil && (c.LatestURL != "" || c.AtomURL != "") {
+		return ""
+	}
+	return DefaultR2BaseURL
+}
+
+// isR2FileURL reports whether raw is an R2 OTA file URL (production
+// base or the configured dummy base).
+func (c *Client) isR2FileURL(raw string) bool {
+	if c != nil && c.R2BaseURL != "" &&
+		strings.HasPrefix(raw, strings.TrimSuffix(c.R2BaseURL, "/")+"/files/") {
+		return true
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" ||
+		strings.ToLower(u.Hostname()) != "jovqo.pages.dev" {
+		return false
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	return len(parts) == 5 && parts[0] == "ota" && parts[1] == "files" &&
+		parts[2] == "jovqo-ime"
+}
+
+var githubDownloadRe = regexp.MustCompile(
+	`^/[^/]+/jovqo-ime/releases/download/v([^/]+)/([^/]+)$`)
+
+// deriveR2FileURL maps this repo's GitHub download URL to its R2
+// file URL, or "" when not derivable / R2 is off.
+func (c *Client) deriveR2FileURL(raw string) string {
+	base := c.r2BaseURL()
+	if base == "" || !isGitHubURL(raw) {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	m := githubDownloadRe.FindStringSubmatch(u.Path)
+	if m == nil {
+		return ""
+	}
+	version, err1 := url.PathUnescape(m[1])
+	asset, err2 := url.PathUnescape(m[2])
+	if err1 != nil || err2 != nil {
+		return ""
+	}
+	return base + "/files/jovqo-ime/" + url.PathEscape(version) +
+		"/" + url.PathEscape(asset)
+}
+
 // manifestTimeout bounds one check-only manifest attempt at 5s.
 func (c *Client) manifestTimeout() time.Duration {
 	if c != nil && c.ManifestTimeout > 0 && c.ManifestTimeout < defaultManifestTimeout {
@@ -328,17 +443,25 @@ func isGitHubURL(raw string) bool {
 	return strings.ToLower(u.Hostname()) == "github.com"
 }
 
-// sourceCandidates expands raw into the ordered source chain:
-// mirrors first (gh-proxy.com, then gh-proxy.org — or the
-// configured prefixes), direct last. Non-GitHub URLs stay
-// direct-only. (Manifests never appear here: they are check-only
-// and carry neither the package nor its checksum.)
+// sourceCandidates expands raw into the ordered source chain: R2
+// files first (release downloads of this repo), then mirrors
+// (gh-proxy.com, then gh-proxy.org — or the configured prefixes),
+// direct last. An R2 file URL yields just the R2 candidate;
+// DownloadVerified appends the GitHub fallback chain. Non-GitHub
+// URLs stay direct-only. (Check manifests never appear here.)
 func (c *Client) sourceCandidates(raw string) []sourceCandidate {
 	direct := sourceCandidate{name: "direct", url: raw}
-	if !isGitHubURL(raw) && (c == nil || !c.mirrorAllURLs) {
-		return []sourceCandidate{direct}
+	if c.isR2FileURL(raw) {
+		return []sourceCandidate{{name: "r2", url: raw, mirror: true}}
 	}
-	var cands []sourceCandidate
+	var head []sourceCandidate
+	if r2 := c.deriveR2FileURL(raw); r2 != "" {
+		head = append(head, sourceCandidate{name: "r2", url: r2, mirror: true})
+	}
+	if !isGitHubURL(raw) && (c == nil || !c.mirrorAllURLs) {
+		return append(head, direct)
+	}
+	cands := head
 	seen := map[string]bool{}
 	for _, prefix := range c.mirrorPrefixes() {
 		prefix = strings.TrimSpace(prefix)
@@ -356,6 +479,22 @@ func (c *Client) sourceCandidates(raw string) []sourceCandidate {
 		cands = append(cands, sourceCandidate{name: name, url: prefix + raw, mirror: true})
 	}
 	return append(cands, direct)
+}
+
+// mergeCandidates concatenates candidate chains de-duplicated by URL.
+func mergeCandidates(chains ...[]sourceCandidate) []sourceCandidate {
+	seen := map[string]bool{}
+	var out []sourceCandidate
+	for _, chain := range chains {
+		for _, cand := range chain {
+			if seen[cand.url] {
+				continue
+			}
+			seen[cand.url] = true
+			out = append(out, cand)
+		}
+	}
+	return out
 }
 
 // attemptTimeout bounds one check/checksum attempt on this source.
@@ -430,11 +569,12 @@ type ghRelease struct {
 	Assets      []ghAsset `json:"assets"`
 }
 
-// CheckLatestContext performs the check, in order: (a) the
-// releases.atom feed through each mirror prefix (gh-proxy.com,
-// then gh-proxy.org), (b) the check-only version manifests
-// (jsDelivr, then JOVQO Pages), (c) the direct github.com
-// releases/latest redirect, (d) the direct atom feed.
+// CheckLatestContext performs the check, in order: (a) the R2
+// manifest (strict full-field validation), (b) the releases.atom
+// feed through each mirror prefix (gh-proxy.com, then
+// gh-proxy.org), then the check-only version manifest (jsDelivr),
+// (c) the direct github.com releases/latest redirect, (d) the
+// direct atom feed.
 // Every source
 // failing yields StatusError with a per-source summary; every source
 // answering 404 yields StatusNoRelease. The route that answered is
@@ -459,6 +599,11 @@ type releaseMeta struct {
 	title       string
 	notes       string
 	publishedAt string
+	// R2 manifest only: asset/sha256/size for the R2 download chain.
+	asset  string
+	sha256 string
+	size   int64
+	r2     bool
 }
 
 // checkAttempt is one metadata source in the check chain.
@@ -468,18 +613,22 @@ type checkAttempt struct {
 	mirror   bool
 	atom     bool // releases.atom feed (mirrored or direct)
 	manifest bool // check-only {"version":"x.y.z"} manifest
+	r2       bool // R2 full manifest, tried first
 }
 
-// checkAttempts builds the ordered chain: mirrored atom feeds
-// first (gh-proxy.com, then gh-proxy.org), then the check-only
-// version manifests (jsDelivr, then JOVQO Pages), then the direct
-// latest redirect, then the direct atom feed. Mirror prefixes
+// checkAttempts builds the ordered chain: R2 manifest first, then
+// mirrored atom feeds (gh-proxy.com, then gh-proxy.org), then the
+// check-only version manifest (jsDelivr), then the direct latest
+// redirect, then the direct atom feed. Mirror prefixes
 // follow the github.com-only rule (sourceCandidates), so a
 // non-GitHub AtomURL override stays direct-only unless
 // mirrorAllURLs; manifest URLs are fetched exactly as configured,
 // never mirror-prefixed.
 func (c *Client) checkAttempts() []checkAttempt {
 	var attempts []checkAttempt
+	if r2 := c.r2ManifestURL(); r2 != "" {
+		attempts = append(attempts, checkAttempt{name: "r2", url: r2, r2: true})
+	}
 	for _, cand := range c.sourceCandidates(c.atomURL()) {
 		if cand.mirror {
 			attempts = append(attempts, checkAttempt{
@@ -508,7 +657,7 @@ func (c *Client) checkAttempts() []checkAttempt {
 // checkAttemptTimeout bounds one check attempt: mirror 8s,
 // manifest at most 5s, direct 3s.
 func (c *Client) checkAttemptTimeout(att checkAttempt) time.Duration {
-	if att.manifest {
+	if att.manifest || att.r2 {
 		return c.manifestTimeout()
 	}
 	return c.attemptTimeout(att.mirror)
@@ -526,6 +675,8 @@ func (c *Client) checkLatestWeb(ctx context.Context, res Result) Result {
 		var code int
 		var err error
 		switch {
+		case att.r2:
+			meta, code, err = c.fetchR2Manifest(ctx, att)
 		case att.manifest:
 			meta, code, err = c.fetchManifest(ctx, att)
 		case att.atom:
@@ -556,17 +707,37 @@ func (c *Client) checkLatestWeb(ctx context.Context, res Result) Result {
 				res.Status = StatusLatest
 				return res
 			}
-			// CI asset names are fixed (release.yml):
-			// jovqo-ime-windows-v{version}.zip plus its same-name
-			// .sha256, under the canonical download path. No API
-			// digest exists on this path; the .sha256 asset is the
-			// mandatory checksum DownloadVerified enforces.
 			res.Status = StatusUpdate
-			res.AssetName = "jovqo-ime-windows-v" + latest + ".zip"
-			res.DownloadURL = "https://github.com/" + Repo +
-				"/releases/download/v" + latest + "/" + res.AssetName
-			res.SHA256URL = res.DownloadURL + ".sha256"
-			res.ExpectedSHA256 = ""
+			if meta.r2 {
+				// R2 manifest: download from R2 files first, GitHub
+				// canonical URLs as the mirror/direct fallback, and
+				// the manifest sha256 enforced three-way.
+				res.AssetName = meta.asset
+				base := c.r2BaseURL()
+				if base == "" {
+					base = DefaultR2BaseURL
+				}
+				res.DownloadURL = base + "/files/jovqo-ime/" +
+					url.PathEscape(latest) + "/" + url.PathEscape(meta.asset)
+				res.SHA256URL = res.DownloadURL + ".sha256"
+				res.FallbackDownloadURL = "https://github.com/" + Repo +
+					"/releases/download/v" + latest + "/" + meta.asset
+				res.FallbackSHA256URL = res.FallbackDownloadURL + ".sha256"
+				res.ExpectedSHA256 = meta.sha256
+				res.Size = meta.size
+			} else {
+				// CI asset names are fixed (release.yml):
+				// jovqo-ime-windows-v{version}.zip plus its same-name
+				// .sha256, under the canonical download path. No API
+				// digest exists on this path; the .sha256 asset is the
+				// mandatory checksum DownloadVerified enforces (the
+				// download chain still tries R2 files first).
+				res.AssetName = "jovqo-ime-windows-v" + latest + ".zip"
+				res.DownloadURL = "https://github.com/" + Repo +
+					"/releases/download/v" + latest + "/" + res.AssetName
+				res.SHA256URL = res.DownloadURL + ".sha256"
+				res.ExpectedSHA256 = ""
+			}
 			if err := validateURL(res.DownloadURL); err != nil {
 				res.Error = err.Error()
 				return res
@@ -791,6 +962,74 @@ func (c *Client) fetchManifest(ctx context.Context, att checkAttempt) (releaseMe
 	if meta.tag == "" {
 		return meta, resp.StatusCode, fmt.Errorf("version manifest has no version")
 	}
+	return meta, resp.StatusCode, nil
+}
+
+var r2AssetRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*\.(zip|exe)$`)
+
+// fetchR2Manifest performs the R2 manifest attempt (tried first):
+// GET {version, asset, sha256, size, notes} with a per-source
+// timeout of at most 5s and Proxy: nil (via httpClient). Strict
+// validation: parseable non-prerelease version, safe asset basename
+// (no path separators/traversal), 64-hex sha256, positive size,
+// optional string notes. Anything else — including a legacy
+// version-only manifest — is an error, so the caller falls through
+// to the mirror chain.
+func (c *Client) fetchR2Manifest(ctx context.Context, att checkAttempt) (releaseMeta, int, error) {
+	var meta releaseMeta
+	if err := validateURL(att.url); err != nil {
+		return meta, 0, err
+	}
+	attemptCtx, cancel := context.WithTimeout(ctx, c.checkAttemptTimeout(att))
+	defer cancel()
+	req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, att.url, nil)
+	if err != nil {
+		return meta, 0, err
+	}
+	req.Header.Set("User-Agent", c.userAgent())
+	req.Header.Set("Accept", "application/json")
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return meta, 0, fmt.Errorf("network error: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		return meta, resp.StatusCode, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	var manifest struct {
+		Version string `json:"version"`
+		Asset   string `json:"asset"`
+		SHA256  string `json:"sha256"`
+		Size    *int64 `json:"size"`
+		Notes   string `json:"notes"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxManifestBytes)).Decode(&manifest); err != nil {
+		return meta, resp.StatusCode, fmt.Errorf("invalid R2 manifest: %w", err)
+	}
+	version := strings.TrimSpace(manifest.Version)
+	version = strings.TrimPrefix(strings.TrimPrefix(version, "v"), "V")
+	parsed, verr := parseVersion(version)
+	if verr != nil || len(parsed.pre) > 0 {
+		return meta, resp.StatusCode, fmt.Errorf("R2 manifest has invalid version %q", manifest.Version)
+	}
+	if !r2AssetRe.MatchString(manifest.Asset) || strings.Contains(manifest.Asset, "..") {
+		return meta, resp.StatusCode, fmt.Errorf("R2 manifest has invalid asset %q", manifest.Asset)
+	}
+	sha := strings.ToLower(strings.TrimSpace(manifest.SHA256))
+	sha = strings.TrimPrefix(sha, "sha256:")
+	if !hexHashRe.MatchString(sha) {
+		return meta, resp.StatusCode, fmt.Errorf("R2 manifest has invalid sha256")
+	}
+	if manifest.Size == nil || *manifest.Size <= 0 {
+		return meta, resp.StatusCode, fmt.Errorf("R2 manifest has invalid size")
+	}
+	meta.tag = version
+	meta.notes = manifest.Notes
+	meta.asset = manifest.Asset
+	meta.sha256 = sha
+	meta.size = *manifest.Size
+	meta.r2 = true
 	return meta, resp.StatusCode, nil
 }
 
@@ -1052,7 +1291,8 @@ func (c *Client) downloadVerified(ctx context.Context, info Result, destDir stri
 	// is accepted; without one, the first valid .sha256 (mirror
 	// preferred) is the expected hash. Either way a package is only
 	// accepted when its own hash equals that expected value.
-	expected, err := c.fetchExpectedHash(ctx, info.SHA256URL, name, digest)
+	expected, err := c.fetchExpectedHash(ctx, info.SHA256URL,
+		info.FallbackSHA256URL, name, digest)
 	if err != nil {
 		return "", 0, 0, err
 	}
@@ -1071,7 +1311,12 @@ func (c *Client) downloadVerified(ctx context.Context, info Result, destDir stri
 	var failures []string
 	var lastWritten, lastTotal int64
 	sawMismatch := false
-	for _, cand := range c.sourceCandidates(info.DownloadURL) {
+	downloadCands := c.sourceCandidates(info.DownloadURL)
+	if info.FallbackDownloadURL != "" {
+		downloadCands = mergeCandidates(downloadCands,
+			c.sourceCandidates(info.FallbackDownloadURL))
+	}
+	for _, cand := range downloadCands {
 		if ctx.Err() != nil {
 			_ = os.Remove(partial)
 			return "", lastWritten, lastTotal, ctx.Err()
@@ -1179,10 +1424,14 @@ var hexHashRe = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 // agrees with the digest the update is refused. Without a digest the
 // first valid .sha256 wins. No valid checksum from any source means
 // refusal — verification is never skipped.
-func (c *Client) fetchExpectedHash(ctx context.Context, shaURL, assetName, digest string) (string, error) {
+func (c *Client) fetchExpectedHash(ctx context.Context, shaURL, fallbackSHAURL, assetName, digest string) (string, error) {
 	var failures []string
 	sawDigestMismatch := false
-	for _, cand := range c.sourceCandidates(shaURL) {
+	cands := c.sourceCandidates(shaURL)
+	if fallbackSHAURL != "" {
+		cands = mergeCandidates(cands, c.sourceCandidates(fallbackSHAURL))
+	}
+	for _, cand := range cands {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
