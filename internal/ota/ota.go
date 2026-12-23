@@ -1,0 +1,975 @@
+// Package ota implements JOVQO IME over-the-air updates.
+//
+// Flow (professional-product standard, user-confirmed, never silent):
+//
+//  1. CheckLatest queries the official GitHub Releases API
+//     (K-Aviqo/jovqo-ime) and reports update / latest / no_release / error.
+//     It only runs when the user clicks "检查更新" — nothing checks in the
+//     background, so the zero-telemetry promise is unchanged.
+//  2. The UI shows the new version and release notes; the user must
+//     explicitly confirm before anything is downloaded or replaced.
+//  3. DownloadVerified downloads the package AND its same-name
+//     "<asset>.sha256" checksum file, verifies SHA-256 while streaming,
+//     and deletes the download on any mismatch. A release without the
+//     .sha256 asset is refused outright.
+//  4. Apply backs up the current files as "<name>.bak-ota-<timestamp>"
+//     and replaces them. On Windows the running exe and the TSF DLLs
+//     (loaded into other apps) cannot be overwritten in place, so Apply
+//     generates an updater script that waits for JOVQO-IME.exe to exit,
+//     backs up, renames the in-use DLLs aside (Windows permits renaming a
+//     loaded image; overwriting/deleting it does not work), copies the
+//     new files in, restarts JOVQO-IME.exe, and rolls back from the
+//     backups if any step fails. Already-running apps keep the old DLL
+//     image mapped until they restart; new processes load the new DLL.
+//     Leftover "<name>.old-ota-<timestamp>" files are removed best-effort
+//     by CleanupOld on the next start.
+//
+// Zero third-party dependencies: standard library only.
+package ota
+
+import (
+	"archive/zip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Repo is the official release repository. The repository has not
+// published a release yet; CheckLatest then honestly returns
+// StatusNoRelease instead of inventing a version.
+const Repo = "K-Aviqo/jovqo-ime"
+
+// DefaultAPIURL is the GitHub "latest release" endpoint for Repo.
+const DefaultAPIURL = "https://api.github.com/repos/" + Repo + "/releases/latest"
+
+// Status is the outcome of a latest-release check.
+type Status string
+
+const (
+	StatusUpdate    Status = "update"     // a newer release exists
+	StatusLatest    Status = "latest"     // already on the newest release
+	StatusNoRelease Status = "no_release" // repository has no published release (GitHub 404)
+	StatusError     Status = "error"      // network / API / parse failure
+)
+
+// Sentinel errors so callers (and tests) can distinguish refusal reasons.
+var (
+	ErrNotConfirmed     = errors.New("ota: user confirmation is required before applying an update")
+	ErrNoChecksum       = errors.New("ota: release has no .sha256 checksum asset; refusing to update")
+	ErrChecksumMismatch = errors.New("ota: SHA-256 checksum mismatch; download deleted")
+	ErrNotNewer         = errors.New("ota: remote version is not newer than the current version")
+	ErrNoAsset          = errors.New("ota: release has no installable Windows package asset")
+)
+
+const (
+	maxChecksumBytes = 64 << 10
+	maxPackageBytes  = 512 << 20
+	maxExtractBytes  = 512 << 20
+	maxNotesRunes    = 4000
+)
+
+// Result describes one CheckLatest outcome. DownloadURL/SHA256URL are
+// only meaningful when Status == StatusUpdate; Updatable is false when
+// a newer release exists but must be refused (no package asset, or no
+// same-name .sha256 asset), with the reason in Error.
+type Result struct {
+	Status         Status `json:"status"`
+	CurrentVersion string `json:"current_version"`
+	LatestVersion  string `json:"latest_version,omitempty"`
+	Notes          string `json:"notes,omitempty"`
+	AssetName      string `json:"asset_name,omitempty"`
+	DownloadURL    string `json:"download_url,omitempty"`
+	SHA256URL      string `json:"sha256_url,omitempty"`
+	PublishedAt    string `json:"published_at,omitempty"`
+	Updatable      bool   `json:"updatable"`
+	Error          string `json:"error,omitempty"`
+}
+
+// Client queries a releases endpoint. The zero value is usable and
+// targets DefaultAPIURL; tests point APIURL at a local dummy server.
+type Client struct {
+	APIURL    string
+	HTTP      *http.Client
+	UserAgent string
+}
+
+func (c *Client) apiURL() string {
+	if c != nil && c.APIURL != "" {
+		return c.APIURL
+	}
+	return DefaultAPIURL
+}
+
+func (c *Client) httpClient() *http.Client {
+	if c != nil && c.HTTP != nil {
+		return c.HTTP
+	}
+	return &http.Client{Timeout: 30 * time.Second}
+}
+
+func (c *Client) userAgent() string {
+	if c != nil && c.UserAgent != "" {
+		return c.UserAgent
+	}
+	return "JOVQO-IME-OTA"
+}
+
+// CheckLatest checks the official repository for a newer release than
+// currentVersion (e.g. config.Version). It never panics and never
+// invents a release: an unpublished repository yields StatusNoRelease.
+func CheckLatest(currentVersion string) Result {
+	return (&Client{}).CheckLatestContext(context.Background(), currentVersion)
+}
+
+// CheckLatestContext is CheckLatest with a caller context.
+func CheckLatestContext(ctx context.Context, currentVersion string) Result {
+	return (&Client{}).CheckLatestContext(ctx, currentVersion)
+}
+
+type ghAsset struct {
+	Name string `json:"name"`
+	URL  string `json:"browser_download_url"`
+}
+
+type ghRelease struct {
+	TagName     string    `json:"tag_name"`
+	Body        string    `json:"body"`
+	Draft       bool      `json:"draft"`
+	Prerelease  bool      `json:"prerelease"`
+	PublishedAt string    `json:"published_at"`
+	Assets      []ghAsset `json:"assets"`
+}
+
+// CheckLatestContext performs the check against this client's endpoint.
+func (c *Client) CheckLatestContext(ctx context.Context, currentVersion string) Result {
+	res := Result{CurrentVersion: strings.TrimSpace(currentVersion)}
+	if _, err := parseVersion(res.CurrentVersion); err != nil {
+		res.Status = StatusError
+		res.Error = fmt.Sprintf("invalid current version %q", currentVersion)
+		return res
+	}
+	api := c.apiURL()
+	if err := validateURL(api); err != nil {
+		res.Status = StatusError
+		res.Error = err.Error()
+		return res
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, api, nil)
+	if err != nil {
+		res.Status = StatusError
+		res.Error = err.Error()
+		return res
+	}
+	req.Header.Set("User-Agent", c.userAgent())
+	req.Header.Set("Accept", "application/vnd.github+json")
+
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		res.Status = StatusError
+		res.Error = "network error: " + err.Error()
+		return res
+	}
+	defer resp.Body.Close()
+
+	switch {
+	case resp.StatusCode == http.StatusNotFound:
+		// GitHub returns 404 both for "no releases yet" and for a
+		// repository that does not exist / is not visible. Report it
+		// honestly as no_release; do not fabricate a version.
+		res.Status = StatusNoRelease
+		res.Error = "仓库尚无正式发布（GitHub 返回 404），暂无可更新版本"
+		return res
+	case resp.StatusCode != http.StatusOK:
+		res.Status = StatusError
+		res.Error = fmt.Sprintf("GitHub API returned HTTP %d", resp.StatusCode)
+		return res
+	}
+
+	var rel ghRelease
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&rel); err != nil {
+		res.Status = StatusError
+		res.Error = "invalid release metadata: " + err.Error()
+		return res
+	}
+	if rel.Draft || rel.Prerelease || strings.TrimSpace(rel.TagName) == "" {
+		res.Status = StatusNoRelease
+		res.Error = "仓库尚无正式发布版本"
+		return res
+	}
+	latest := strings.TrimPrefix(strings.TrimSpace(rel.TagName), "v")
+	latest = strings.TrimPrefix(latest, "V")
+	if _, err := parseVersion(latest); err != nil {
+		res.Status = StatusError
+		res.Error = fmt.Sprintf("invalid release tag %q", rel.TagName)
+		return res
+	}
+	res.LatestVersion = latest
+	res.Notes = truncateRunes(strings.TrimSpace(rel.Body), maxNotesRunes)
+	res.PublishedAt = rel.PublishedAt
+
+	if !IsNewer(latest, res.CurrentVersion) {
+		res.Status = StatusLatest
+		return res
+	}
+	res.Status = StatusUpdate
+
+	asset, ok := pickPackageAsset(rel.Assets)
+	if !ok {
+		res.Error = ErrNoAsset.Error()
+		return res
+	}
+	res.AssetName = asset.Name
+	res.DownloadURL = asset.URL
+	// The checksum asset must be the same-name "<asset>.sha256" file.
+	// A release without it is shown to the user but refused.
+	want := asset.Name + ".sha256"
+	for _, a := range rel.Assets {
+		if a.Name == want && a.URL != "" {
+			res.SHA256URL = a.URL
+			break
+		}
+	}
+	if res.SHA256URL == "" {
+		res.Error = ErrNoChecksum.Error()
+		return res
+	}
+	if err := validateURL(res.DownloadURL); err != nil {
+		res.Error = err.Error()
+		return res
+	}
+	if err := validateURL(res.SHA256URL); err != nil {
+		res.Error = err.Error()
+		return res
+	}
+	res.Updatable = true
+	return res
+}
+
+// pickPackageAsset prefers the Windows x64 zip package (exe + TSF DLLs),
+// then any non-source zip, then a Windows exe. Source archives and
+// checksum files are never installable packages.
+func pickPackageAsset(assets []ghAsset) (ghAsset, bool) {
+	score := func(name string) int {
+		n := strings.ToLower(name)
+		if strings.Contains(n, "source") || strings.HasSuffix(n, ".sha256") {
+			return -1
+		}
+		switch {
+		case strings.HasSuffix(n, ".zip") && strings.Contains(n, "windows"):
+			return 4
+		case strings.HasSuffix(n, ".zip"):
+			return 3
+		case strings.HasSuffix(n, ".exe") && strings.Contains(n, "windows"):
+			return 2
+		case strings.HasSuffix(n, ".exe"):
+			return 1
+		}
+		return -1
+	}
+	best, bestScore := ghAsset{}, 0
+	for _, a := range assets {
+		if a.URL == "" {
+			continue
+		}
+		if s := score(a.Name); s > bestScore {
+			best, bestScore = a, s
+		}
+	}
+	return best, bestScore > 0
+}
+
+// DownloadVerified downloads info's package into destDir and verifies
+// its SHA-256 against the release's .sha256 asset. On any failure the
+// partial/mismatched file is deleted and an error is returned; a path
+// is returned only for a fully verified package.
+func DownloadVerified(info Result, destDir string) (string, error) {
+	return (&Client{}).DownloadVerifiedContext(context.Background(), info, destDir)
+}
+
+// DownloadVerifiedContext is DownloadVerified with a caller context.
+func (c *Client) DownloadVerifiedContext(ctx context.Context, info Result, destDir string) (string, error) {
+	return c.DownloadVerifiedProgress(ctx, info, destDir, nil)
+}
+
+// DownloadVerifiedProgress is DownloadVerifiedContext plus progress
+// reporting: downloading (bytes/total/percent/speed/ETA, cancellable
+// via ctx), then verifying, and failed/cancelled on any error. The
+// partial file is deleted on failure or cancellation alike.
+func (c *Client) DownloadVerifiedProgress(ctx context.Context, info Result, destDir string, onProgress ProgressFunc) (string, error) {
+	path, downloaded, total, err := c.downloadVerified(ctx, info, destDir, onProgress)
+	if err != nil {
+		if ctx.Err() != nil {
+			failStage(onProgress, info.LatestVersion, downloaded, total, ctx.Err())
+			return "", ctx.Err()
+		}
+		failStage(onProgress, info.LatestVersion, downloaded, total, err)
+		return "", err
+	}
+	return path, nil
+}
+
+func (c *Client) downloadVerified(ctx context.Context, info Result, destDir string, onProgress ProgressFunc) (string, int64, int64, error) {
+	if info.Status != "" && info.Status != StatusUpdate {
+		return "", 0, 0, fmt.Errorf("%w (status=%s)", ErrNotNewer, info.Status)
+	}
+	if info.CurrentVersion != "" && info.LatestVersion != "" &&
+		!IsNewer(info.LatestVersion, info.CurrentVersion) {
+		return "", 0, 0, ErrNotNewer
+	}
+	if info.DownloadURL == "" {
+		return "", 0, 0, ErrNoAsset
+	}
+	if info.SHA256URL == "" {
+		return "", 0, 0, ErrNoChecksum
+	}
+	if err := validateURL(info.DownloadURL); err != nil {
+		return "", 0, 0, err
+	}
+	if err := validateURL(info.SHA256URL); err != nil {
+		return "", 0, 0, err
+	}
+	name := filepath.Base(strings.TrimSpace(info.AssetName))
+	if name == "." || name == string(filepath.Separator) || name == "" {
+		if u, err := url.Parse(info.DownloadURL); err == nil {
+			name = path.Base(u.Path)
+		}
+	}
+	lower := strings.ToLower(name)
+	if !strings.HasSuffix(lower, ".zip") && !strings.HasSuffix(lower, ".exe") {
+		return "", 0, 0, fmt.Errorf("ota: unsupported package asset %q", name)
+	}
+
+	expected, err := c.fetchExpectedHash(ctx, info.SHA256URL, name)
+	if err != nil {
+		return "", 0, 0, err
+	}
+
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		return "", 0, 0, err
+	}
+	partial := filepath.Join(destDir, ".partial-"+name)
+	final := filepath.Join(destDir, name)
+	_ = os.Remove(partial)
+
+	emit(onProgress, Progress{Stage: StageDownloading, Version: info.LatestVersion, ETASeconds: -1, Cancellable: true})
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, info.DownloadURL, nil)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	req.Header.Set("User-Agent", c.userAgent())
+	// Downloads can be slow; use a generous timeout unless caller set one.
+	hc := c.httpClient()
+	if c == nil || c.HTTP == nil {
+		hc = &http.Client{Timeout: 10 * time.Minute}
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return "", 0, 0, fmt.Errorf("ota: download failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", 0, 0, fmt.Errorf("ota: download returned HTTP %d", resp.StatusCode)
+	}
+
+	f, err := os.OpenFile(partial, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	h := sha256.New()
+	pw := newProgressWriter(onProgress, info.LatestVersion, resp.ContentLength)
+	written, copyErr := io.Copy(io.MultiWriter(f, h, pw), io.LimitReader(resp.Body, maxPackageBytes+1))
+	pw.finish()
+	closeErr := f.Close()
+	if copyErr != nil || closeErr != nil || written > maxPackageBytes {
+		_ = os.Remove(partial)
+		if written > maxPackageBytes {
+			return "", written, pw.total, fmt.Errorf("ota: package exceeds %d bytes; download deleted", maxPackageBytes)
+		}
+		if copyErr != nil {
+			return "", written, pw.total, fmt.Errorf("ota: download failed: %w", copyErr)
+		}
+		return "", written, pw.total, closeErr
+	}
+	emit(onProgress, Progress{Stage: StageVerifying, Version: info.LatestVersion,
+		Downloaded: written, Total: written, Percent: 100, ETASeconds: -1, Cancellable: true})
+	if hex.EncodeToString(h.Sum(nil)) != expected {
+		_ = os.Remove(partial)
+		return "", written, written, ErrChecksumMismatch
+	}
+	_ = os.Remove(final)
+	if err := os.Rename(partial, final); err != nil {
+		_ = os.Remove(partial)
+		return "", written, written, err
+	}
+	return final, written, written, nil
+}
+
+var hexHashRe = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+
+// fetchExpectedHash reads a "<hex>  <filename>" checksum file. If the
+// file names a file, it must name the package being downloaded.
+func (c *Client) fetchExpectedHash(ctx context.Context, shaURL, assetName string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, shaURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", c.userAgent())
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return "", fmt.Errorf("ota: checksum download failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("ota: checksum download returned HTTP %d", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxChecksumBytes))
+	if err != nil {
+		return "", err
+	}
+	fields := strings.Fields(string(raw))
+	if len(fields) == 0 || !hexHashRe.MatchString(fields[0]) {
+		return "", fmt.Errorf("ota: checksum file does not contain a SHA-256 hash; refusing to update")
+	}
+	if len(fields) > 1 {
+		named := filepath.Base(strings.TrimPrefix(fields[1], "*"))
+		if named != assetName {
+			return "", fmt.Errorf("ota: checksum file is for %q, not %q; refusing to update", named, assetName)
+		}
+	}
+	return strings.ToLower(fields[0]), nil
+}
+
+// validateURL allows HTTPS anywhere, and plain HTTP only to loopback
+// (local dummy tests). Release downloads must never travel in cleartext.
+func validateURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("ota: invalid URL %q", raw)
+	}
+	switch u.Scheme {
+	case "https":
+		return nil
+	case "http":
+		host := u.Hostname()
+		if host == "localhost" {
+			return nil
+		}
+		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			return nil
+		}
+		return fmt.Errorf("ota: refusing non-HTTPS URL %q", raw)
+	default:
+		return fmt.Errorf("ota: refusing URL scheme %q", u.Scheme)
+	}
+}
+
+// ---- version comparison -------------------------------------------------
+
+type version struct {
+	core []int
+	pre  []string // prerelease identifiers, empty for a release
+}
+
+func parseVersion(s string) (version, error) {
+	s = strings.TrimSpace(s)
+	s = strings.TrimPrefix(strings.TrimPrefix(s, "v"), "V")
+	if i := strings.Index(s, "+"); i >= 0 {
+		s = s[:i] // build metadata does not affect precedence
+	}
+	var v version
+	core := s
+	if i := strings.Index(s, "-"); i >= 0 {
+		core = s[:i]
+		v.pre = strings.Split(s[i+1:], ".")
+	}
+	if core == "" {
+		return v, fmt.Errorf("empty version")
+	}
+	for _, p := range strings.Split(core, ".") {
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 0 {
+			return v, fmt.Errorf("invalid version component %q", p)
+		}
+		v.core = append(v.core, n)
+	}
+	return v, nil
+}
+
+// CompareVersions returns -1, 0 or +1 (a < b, a == b, a > b) using
+// semver precedence: 1.3.2 > 1.3.2-beta, 1.10.0 > 1.9.9.
+func CompareVersions(a, b string) int {
+	va, errA := parseVersion(a)
+	vb, errB := parseVersion(b)
+	if errA != nil || errB != nil {
+		return strings.Compare(a, b)
+	}
+	for i := 0; i < len(va.core) || i < len(vb.core); i++ {
+		var x, y int
+		if i < len(va.core) {
+			x = va.core[i]
+		}
+		if i < len(vb.core) {
+			y = vb.core[i]
+		}
+		if x != y {
+			if x < y {
+				return -1
+			}
+			return 1
+		}
+	}
+	switch {
+	case len(va.pre) == 0 && len(vb.pre) == 0:
+		return 0
+	case len(va.pre) == 0:
+		return 1 // release > prerelease
+	case len(vb.pre) == 0:
+		return -1
+	}
+	for i := 0; i < len(va.pre) && i < len(vb.pre); i++ {
+		x, y := va.pre[i], vb.pre[i]
+		if x == y {
+			continue
+		}
+		nx, errX := strconv.Atoi(x)
+		ny, errY := strconv.Atoi(y)
+		switch {
+		case errX == nil && errY == nil:
+			if nx < ny {
+				return -1
+			}
+			return 1
+		case errX == nil:
+			return -1 // numeric < alphanumeric
+		case errY == nil:
+			return 1
+		case x < y:
+			return -1
+		default:
+			return 1
+		}
+	}
+	switch {
+	case len(va.pre) < len(vb.pre):
+		return -1
+	case len(va.pre) > len(vb.pre):
+		return 1
+	}
+	return 0
+}
+
+// IsNewer reports whether remote is strictly newer than current.
+func IsNewer(remote, current string) bool {
+	return CompareVersions(remote, current) > 0
+}
+
+func truncateRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "\n…"
+}
+
+// ---- apply --------------------------------------------------------------
+
+// replaceableFiles is the whitelist of install-dir files an update
+// package may replace. Anything else in a zip is ignored, so a package
+// can never drop arbitrary files into the install directory.
+var replaceableFiles = map[string]string{
+	"jovqo-ime.exe":         "JOVQO-IME.exe",
+	"jovqo-ime-console.exe": "JOVQO-IME-Console.exe",
+	"jovqo-tsf-x64.dll":     "JOVQO-TSF-x64.dll",
+	"jovqo-tsf-x86.dll":     "JOVQO-TSF-x86.dll",
+}
+
+// FileReplace is one planned file replacement.
+type FileReplace struct {
+	Name       string `json:"name"`
+	StagedPath string `json:"staged_path"`
+	TargetPath string `json:"target_path"`
+	BackupPath string `json:"backup_path"`
+	OldPath    string `json:"old_path"` // rename-aside target for in-use DLLs
+}
+
+// ApplyOptions controls Apply. Confirmed must be true — it represents
+// the user explicitly confirming the update in the UI after seeing the
+// version and release notes. Without it Apply refuses and touches
+// nothing.
+type ApplyOptions struct {
+	Confirmed  bool
+	StagedPath string // verified package from DownloadVerified (.zip or .exe)
+	InstallDir string // directory containing JOVQO-IME.exe and the TSF DLLs
+	// DeferToScript writes a Windows updater script instead of replacing
+	// files in-process. Required on Windows, where the running exe and
+	// TSF DLLs loaded into other apps cannot be overwritten. The caller
+	// launches the script and then exits so the script can proceed.
+	DeferToScript bool
+	Now           func() time.Time // injectable clock for tests
+	// OnProgress, if set, receives backing_up -> installing -> done
+	// (or failed) snapshots. These stages are not cancellable: once
+	// backup starts the update completes or rolls back.
+	OnProgress ProgressFunc
+}
+
+// ApplyResult reports what Apply did (or, when Deferred, what the
+// updater script will do).
+type ApplyResult struct {
+	Replaced     bool          `json:"replaced"`
+	Deferred     bool          `json:"deferred"`
+	ScriptPath   string        `json:"script_path,omitempty"`
+	StagingDir   string        `json:"staging_dir"`
+	BackupSuffix string        `json:"backup_suffix"`
+	Files        []FileReplace `json:"files"`
+	Message      string        `json:"message"`
+}
+
+// Apply installs a verified package. See the package comment for the
+// TSF-DLL-locking strategy. Direct mode (DeferToScript=false) backs up
+// and replaces immediately, rolling back on failure; it is used by
+// tests and non-Windows runs. Deferred mode only stages files and
+// writes the updater script — replacement happens after the caller
+// launches the script and exits.
+func Apply(opts ApplyOptions) (res *ApplyResult, err error) {
+	defer func() {
+		if err != nil && opts.Confirmed {
+			failStage(opts.OnProgress, "", 0, 0, err)
+		}
+	}()
+	if !opts.Confirmed {
+		return nil, ErrNotConfirmed
+	}
+	if opts.StagedPath == "" || opts.InstallDir == "" {
+		return nil, fmt.Errorf("ota: StagedPath and InstallDir are required")
+	}
+	if _, err := os.Stat(opts.StagedPath); err != nil {
+		return nil, fmt.Errorf("ota: staged package: %w", err)
+	}
+	if err := os.MkdirAll(opts.InstallDir, 0o755); err != nil {
+		return nil, err
+	}
+	now := time.Now
+	if opts.Now != nil {
+		now = opts.Now
+	}
+	stamp := now().Format("20060102-150405")
+	suffix := ".bak-ota-" + stamp
+	staging := filepath.Join(opts.InstallDir, ".jovqo-ota-staging-"+stamp)
+	if err := os.MkdirAll(staging, 0o755); err != nil {
+		return nil, err
+	}
+
+	names, err := stagePackage(opts.StagedPath, staging)
+	if err != nil {
+		_ = os.RemoveAll(staging)
+		return nil, err
+	}
+	sort.Strings(names)
+
+	res = &ApplyResult{StagingDir: staging, BackupSuffix: suffix}
+	for _, name := range names {
+		target := filepath.Join(opts.InstallDir, name)
+		res.Files = append(res.Files, FileReplace{
+			Name:       name,
+			StagedPath: filepath.Join(staging, name),
+			TargetPath: target,
+			BackupPath: target + suffix,
+			OldPath:    target + ".old-ota-" + stamp,
+		})
+	}
+
+	if opts.DeferToScript {
+		// The script itself backs up / renames-aside / replaces after
+		// this process exits, so these stages report preparation; the
+		// script logs the real backup/install to ota-apply.log.
+		emit(opts.OnProgress, Progress{Stage: StageBackingUp, Percent: 100, ETASeconds: -1})
+		emit(opts.OnProgress, Progress{Stage: StageInstalling, Percent: 100, ETASeconds: -1})
+		script := BuildUpdaterScript(opts.InstallDir, res.Files)
+		scriptPath := filepath.Join(opts.InstallDir, "jovqo-ota-apply.bat")
+		if err := os.WriteFile(scriptPath, []byte(script), 0o644); err != nil {
+			return nil, err
+		}
+		emit(opts.OnProgress, Progress{Stage: StageDone, Percent: 100, ETASeconds: 0})
+		res.Deferred = true
+		res.ScriptPath = scriptPath
+		res.Message = "更新包已校验并暂存；启动更新脚本并退出 JOVQO 后将备份旧版、替换文件并自动重启，失败自动回滚。"
+		return res, nil
+	}
+
+	// Direct mode: back up first, then replace; roll back on any error.
+	emit(opts.OnProgress, Progress{Stage: StageBackingUp, ETASeconds: -1})
+	for i, f := range res.Files {
+		emit(opts.OnProgress, Progress{Stage: StageBackingUp, ETASeconds: -1,
+			Percent: percentOf(int64(i), int64(len(res.Files)))})
+		if _, err := os.Stat(f.TargetPath); err == nil {
+			if err := copyFile(f.TargetPath, f.BackupPath); err != nil {
+				return nil, fmt.Errorf("ota: backup %s: %w", f.Name, err)
+			}
+		}
+	}
+	emit(opts.OnProgress, Progress{Stage: StageInstalling, ETASeconds: -1})
+	var done []FileReplace
+	for _, f := range res.Files {
+		emit(opts.OnProgress, Progress{Stage: StageInstalling, ETASeconds: -1,
+			Percent: percentOf(int64(len(done)), int64(len(res.Files)))})
+		if err := replaceFile(f.StagedPath, f.TargetPath); err != nil {
+			for _, d := range done {
+				if _, serr := os.Stat(d.BackupPath); serr == nil {
+					_ = copyFile(d.BackupPath, d.TargetPath)
+				} else {
+					_ = os.Remove(d.TargetPath)
+				}
+			}
+			return nil, fmt.Errorf("ota: replace %s failed, rolled back: %w", f.Name, err)
+		}
+		done = append(done, f)
+	}
+	_ = os.RemoveAll(staging)
+	emit(opts.OnProgress, Progress{Stage: StageDone, Percent: 100, ETASeconds: 0})
+	res.Replaced = true
+	res.Message = "更新完成，旧版已备份（" + suffix + "）。"
+	return res, nil
+}
+
+// stagePackage extracts whitelisted files from a .zip package, or
+// stages a single .exe as JOVQO-IME.exe. It returns canonical names.
+func stagePackage(stagedPath, staging string) ([]string, error) {
+	lower := strings.ToLower(stagedPath)
+	switch {
+	case strings.HasSuffix(lower, ".exe"):
+		dst := filepath.Join(staging, "JOVQO-IME.exe")
+		if err := copyFile(stagedPath, dst); err != nil {
+			return nil, err
+		}
+		return []string{"JOVQO-IME.exe"}, nil
+	case strings.HasSuffix(lower, ".zip"):
+		r, err := zip.OpenReader(stagedPath)
+		if err != nil {
+			return nil, fmt.Errorf("ota: open package: %w", err)
+		}
+		defer r.Close()
+		var names []string
+		var total int64
+		seen := map[string]bool{}
+		for _, entry := range r.File {
+			base := path.Base(strings.ReplaceAll(entry.Name, "\\", "/"))
+			canonical, ok := replaceableFiles[strings.ToLower(base)]
+			if !ok || entry.FileInfo().IsDir() || seen[canonical] {
+				continue // ignore non-whitelisted entries entirely
+			}
+			if entry.UncompressedSize64 > maxExtractBytes {
+				return nil, fmt.Errorf("ota: %s too large in package", base)
+			}
+			rc, err := entry.Open()
+			if err != nil {
+				return nil, err
+			}
+			dst := filepath.Join(staging, canonical)
+			out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+			if err != nil {
+				rc.Close()
+				return nil, err
+			}
+			n, copyErr := io.Copy(out, io.LimitReader(rc, maxExtractBytes+1))
+			closeErr := out.Close()
+			rc.Close()
+			total += n
+			if copyErr != nil || closeErr != nil || total > maxExtractBytes {
+				return nil, fmt.Errorf("ota: extract %s failed", base)
+			}
+			seen[canonical] = true
+			names = append(names, canonical)
+		}
+		if !seen["JOVQO-IME.exe"] {
+			return nil, fmt.Errorf("ota: package does not contain JOVQO-IME.exe; refusing to apply")
+		}
+		return names, nil
+	default:
+		return nil, fmt.Errorf("ota: unsupported package type %q", filepath.Base(stagedPath))
+	}
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+// replaceFile moves staged over target via a same-directory temp file
+// so a crash never leaves a half-written target.
+func replaceFile(staged, target string) error {
+	tmp := target + ".ota-new"
+	_ = os.Remove(tmp)
+	if err := copyFile(staged, tmp); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		// Windows cannot rename over an existing file in some cases.
+		_ = os.Remove(target)
+		if err2 := os.Rename(tmp, target); err2 != nil {
+			_ = os.Remove(tmp)
+			return err2
+		}
+	}
+	return nil
+}
+
+// BuildUpdaterScript renders the Windows updater batch script: wait for
+// JOVQO-IME.exe to exit (max 120s), back up each file, rename in-use
+// files aside, copy new files in, restart, and roll back from backups
+// on any failure. Progress is appended to ota-apply.log in installDir.
+func BuildUpdaterScript(installDir string, files []FileReplace) string {
+	// cmd.exe paths: normalize to backslashes regardless of the OS the
+	// script was generated on.
+	win := func(p string) string { return strings.ReplaceAll(p, "/", `\`) }
+	norm := make([]FileReplace, len(files))
+	for i, f := range files {
+		f.StagedPath, f.TargetPath = win(f.StagedPath), win(f.TargetPath)
+		f.BackupPath, f.OldPath = win(f.BackupPath), win(f.OldPath)
+		norm[i] = f
+	}
+	files = norm
+	exe := win(filepath.Join(installDir, "JOVQO-IME.exe"))
+	logPath := win(filepath.Join(installDir, "ota-apply.log"))
+	var b strings.Builder
+	line := func(s string) { b.WriteString(s + "\r\n") }
+
+	line("@echo off")
+	line("rem JOVQO IME OTA updater - generated by JOVQO. Do not edit.")
+	line("setlocal EnableExtensions")
+	line(fmt.Sprintf(`set "LOG=%s"`, logPath))
+	line(`echo [%date% %time%] JOVQO OTA apply started >> "%LOG%"`)
+	line("set /a WAITED=0")
+	line(":wait_exe")
+	line(`tasklist /FI "IMAGENAME eq JOVQO-IME.exe" 2>nul | find /I "JOVQO-IME.exe" >nul`)
+	line("if errorlevel 1 goto exe_gone")
+	line("set /a WAITED+=1")
+	line("if %WAITED% GEQ 120 goto wait_timeout")
+	line("timeout /t 1 /nobreak >nul")
+	line("goto wait_exe")
+	line(":exe_gone")
+	line(`echo [%date% %time%] JOVQO-IME.exe exited, replacing files >> "%LOG%"`)
+
+	for _, f := range files {
+		// 1) Backup the current file (rollback source).
+		line(fmt.Sprintf(`if exist "%s" copy /Y "%s" "%s" >nul || goto rollback`,
+			f.TargetPath, f.TargetPath, f.BackupPath))
+		// 2) Rename the current file aside. A TSF DLL loaded into other
+		//    apps cannot be overwritten or deleted, but Windows allows
+		//    renaming a loaded image; running apps keep the old image
+		//    until they restart, new processes load the new DLL.
+		line(fmt.Sprintf(`if exist "%s" move /Y "%s" "%s" >nul || goto rollback`,
+			f.TargetPath, f.TargetPath, f.OldPath))
+		// 3) Copy the new file into place.
+		line(fmt.Sprintf(`copy /Y "%s" "%s" >nul || goto rollback`, f.StagedPath, f.TargetPath))
+		line(fmt.Sprintf(`echo [%%date%% %%time%%] replaced %s (backup: %s) >> "%%LOG%%"`,
+			f.Name, filepath.Base(f.BackupPath)))
+	}
+
+	// Success: best-effort cleanup of renamed-aside files (still-loaded
+	// DLLs stay until reboot / next-start CleanupOld), drop staging,
+	// restart JOVQO.
+	for _, f := range files {
+		line(fmt.Sprintf(`del /F /Q "%s" >nul 2>&1`, f.OldPath))
+	}
+	if len(files) > 0 {
+		staging := files[0].StagedPath
+		if i := strings.LastIndex(staging, `\`); i > 0 {
+			staging = staging[:i]
+		}
+		line(fmt.Sprintf(`rmdir /S /Q "%s" >nul 2>&1`, staging))
+	}
+	line(`echo [%date% %time%] JOVQO OTA apply succeeded, restarting >> "%LOG%"`)
+	line(fmt.Sprintf(`start "" "%s"`, exe))
+	line("exit /b 0")
+
+	line(":wait_timeout")
+	line(`echo [%date% %time%] JOVQO-IME.exe still running after 120s, update aborted, nothing changed >> "%LOG%"`)
+	line("exit /b 2")
+
+	line(":rollback")
+	line(`echo [%date% %time%] replace failed, rolling back from backups >> "%LOG%"`)
+	for _, f := range files {
+		line(fmt.Sprintf(`if exist "%s" copy /Y "%s" "%s" >nul 2>&1`,
+			f.BackupPath, f.BackupPath, f.TargetPath))
+	}
+	line(`echo [%date% %time%] rollback finished, restarting previous version >> "%LOG%"`)
+	line(fmt.Sprintf(`start "" "%s"`, exe))
+	line("exit /b 1")
+	return b.String()
+}
+
+// CleanupOld removes leftover "<name>.old-ota-*" files and staging
+// directories from a previous update. Best effort: files still loaded
+// by running apps simply remain for the next start. Returns how many
+// entries were removed.
+func CleanupOld(installDir string) int {
+	entries, err := os.ReadDir(installDir)
+	if err != nil {
+		return 0
+	}
+	removed := 0
+	for _, e := range entries {
+		name := e.Name()
+		if strings.Contains(name, ".old-ota-") || strings.HasPrefix(name, ".jovqo-ota-staging-") {
+			if os.RemoveAll(filepath.Join(installDir, name)) == nil {
+				removed++
+			}
+		}
+	}
+	return removed
+}
+
+// RestoreBackups copies every "<name><suffix>" backup in installDir
+// back over "<name>" — the manual recovery path if an update ever
+// leaves the install broken. suffix is ApplyResult.BackupSuffix.
+func RestoreBackups(installDir, suffix string) error {
+	if suffix == "" || !strings.HasPrefix(suffix, ".bak-ota-") {
+		return fmt.Errorf("ota: invalid backup suffix %q", suffix)
+	}
+	entries, err := os.ReadDir(installDir)
+	if err != nil {
+		return err
+	}
+	restored := 0
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), suffix) {
+			continue
+		}
+		target := filepath.Join(installDir, strings.TrimSuffix(e.Name(), suffix))
+		if err := copyFile(filepath.Join(installDir, e.Name()), target); err != nil {
+			return fmt.Errorf("ota: restore %s: %w", e.Name(), err)
+		}
+		restored++
+	}
+	if restored == 0 {
+		return fmt.Errorf("ota: no backups with suffix %q in %s", suffix, installDir)
+	}
+	return nil
+}

@@ -1,0 +1,697 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>JOVQO 中文输入法 · 深绿 | JOVQO</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body class="theme-pine_gold_glass">
+  <!--  Ambient Background Orbs -->
+  <div class="ambient-bg" aria-hidden="true">
+    <div class="orb orb-1"></div>
+    <div class="orb orb-2"></div>
+    <div class="orb orb-3"></div>
+  </div>
+
+  <div class="app-shell">
+    <!-- Left Navigation Rail -->
+    <aside class="sidebar glass-panel">
+      <div class="brand-header">
+        <div class="brand-emblem" title="JOVQO">
+          <span>J</span>
+        </div>
+        <div class="brand-meta">
+          <div class="brand-title">JOVQO</div>
+          <div class="brand-sub" data-i18n="brand_sub">中文输入法 · JOVQO</div>
+        </div>
+      </div>
+
+      <div class="privacy-quick-card" id="sidebarPrivacyCard">
+        <div class="pq-top">
+          <span class="pq-dot" id="privacyDot"></span>
+          <span class="pq-label" id="privacyBadgeText" data-i18n="privacy_guarding">零遥测守护中</span>
+        </div>
+        <button class="btn-mini-gold" id="btnQuickPrivacy" data-i18n="btn_enter_privacy">隐私模式</button>
+      </div>
+
+      <nav class="nav-list" id="navList">
+        <button class="nav-item active" data-tab="sandbox"><span class="nav-ic">⌨️</span><span data-i18n="nav_sandbox">实时输入沙盒</span></button>
+        <button class="nav-item" data-tab="handwriting"><span class="nav-ic">✍️</span><span data-i18n="nav_handwriting">手写输入板</span></button>
+        <button class="nav-item" data-tab="voice"><span class="nav-ic">🎙️</span><span data-i18n="nav_voice">语音输入</span></button>
+        <button class="nav-item" data-tab="emoji"><span class="nav-ic">✨</span><span data-i18n="nav_emoji">表情与颜文字</span></button>
+        <button class="nav-item" data-tab="clipboard"><span class="nav-ic">📋</span><span data-i18n="nav_clipboard">剪贴板历史</span></button>
+        <button class="nav-item" data-tab="phrases"><span class="nav-ic">⚡</span><span data-i18n="nav_phrases">快捷短语</span></button>
+        <button class="nav-item" data-tab="engine"><span class="nav-ic">⚙️</span><span data-i18n="nav_engine">方案·双拼·自启</span></button>
+        <button class="nav-item" data-tab="dictsync"><span class="nav-ic">☁️</span><span data-i18n="nav_dictsync">云词库与同步</span></button>
+        <button class="nav-item" data-tab="themeprivacy"><span class="nav-ic">🛡️</span><span data-i18n="nav_themeprivacy">皮肤·隐私·零遥测</span></button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="stat-pill"><span data-i18n="side_dict_label">内置词条</span><strong id="sideDictCount">--</strong></div>
+        <div class="stat-pill"><span data-i18n="side_cloud_label">在线云候选</span><strong id="sideCloudState" class="gold-text" data-i18n="side_cloud_off">已关闭（零外联）</strong></div>
+        <div class="stat-pill"><span data-i18n="side_tele_label">遥测发包</span><strong class="gold-text" data-i18n="side_tele_val">0 次</strong></div>
+        <div class="version-line" data-i18n="version_line">JOVQO IME v1.1.1 (TSF) · © JOVQO / JOVQO</div>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main class="main-stage">
+      <!-- Floating  Status Bar -->
+      <header class="status-pill glass-panel">
+        <div class="status-left">
+          <button class="pill-chip gold-chip" id="stLangBtn">中</button>
+          <select class="pill-select" id="stModeSelect">
+            <option value="pinyin" data-i18n="mode_pinyin">全拼 / 简拼</option>
+            <option value="shuangpin" data-i18n="mode_shuangpin">双拼</option>
+            <option value="wubi86" data-i18n="mode_wubi86">五笔 86</option>
+            <option value="wubi98" data-i18n="mode_wubi98">五笔 98</option>
+            <option value="wubipinyin" data-i18n="mode_wubipinyin">五笔拼音混输</option>
+          </select>
+          <button class="pill-chip" id="stPuncBtn">，。</button>
+          <button class="pill-chip" id="stFuzzyBtn" data-i18n="chip_fuzzy">模糊音</button>
+          <button class="pill-chip" id="stCorrBtn" data-i18n="chip_corr">纠错</button>
+        </div>
+        <div class="status-right">
+          <span class="hook-indicator" id="hookIndicator">TSF 引擎就绪</span>
+          <button class="pill-chip" id="btnUiLang" data-i18n="ui_lang_btn">EN</button>
+          <button class="pill-icon-btn" data-jump="handwriting" title="Ctrl+Shift+H">✍️</button>
+          <button class="pill-icon-btn" data-jump="voice" title="Ctrl+Shift+M">🎙️</button>
+          <button class="pill-icon-btn" data-jump="emoji" title="Ctrl+Shift+E">😄</button>
+          <button class="pill-icon-btn" data-jump="clipboard" title="Ctrl+Shift+V">📋</button>
+          <button class="pill-icon-btn" id="stPrivacyIcon" title="Ctrl+Shift+P">🛡️</button>
+        </div>
+      </header>
+
+      <!-- TAB 1: LIVE SANDBOX -->
+      <section class="tab-pane active" id="tab-sandbox">
+        <div class="glass-card hero-sandbox">
+          <div class="card-head">
+            <div>
+              <h2 data-i18n="sandbox_title">实时输入体验沙盒</h2>
+              <p class="muted" data-i18n="sandbox_desc"></p>
+            </div>
+            <div class="btn-row">
+              <button class="btn-outline" id="btnClearEditor" data-i18n="btn_clear_editor">清空文本</button>
+              <button class="btn-gold" id="btnInjectEditor" data-i18n="btn_push_tsf">推送至 TSF 焦点文档</button>
+            </div>
+          </div>
+
+          <div class="demo-bar">
+            <span class="demo-label" data-i18n="demo_label">快捷实测：</span>
+            <button class="demo-chip" data-demo="woxiangqubeijing" data-mode="pinyin" data-i18n="demo_sentence"></button>
+            <button class="demo-chip" data-demo="nihoa" data-mode="pinyin" data-i18n="demo_typo"></button>
+            <button class="demo-chip" data-demo="srf" data-mode="pinyin" data-i18n="demo_jianpin"></button>
+            <button class="demo-chip" data-demo="VSCode" data-mode="pinyin" data-i18n="demo_mixed"></button>
+            <button class="demo-chip" data-demo="kaixin" data-mode="pinyin" data-i18n="demo_emoji"></button>
+            <button class="demo-chip" data-demo="rq" data-mode="pinyin" data-i18n="demo_phrase"></button>
+            <button class="demo-chip" data-demo="nihc" data-mode="shuangpin" data-i18n="demo_shuangpin"></button>
+            <button class="demo-chip" data-demo="khlg" data-mode="wubi86" data-i18n="demo_wubi"></button>
+          </div>
+
+          <div class="editor-wrap">
+            <textarea id="sandboxEditor" rows="5" data-i18n-placeholder="editor_placeholder"></textarea>
+            <div class="editor-telemetry">
+              <span id="latencyBadge">0.0 ms</span>
+              <span id="cursorModeHint"></span>
+            </div>
+          </div>
+
+          <div class="candidate-dock" id="candidateDock">
+            <div class="cand-glass-bar" id="candGlassBar">
+              <div class="cand-header">
+                <div class="cand-brand-tag">JOVQO</div>
+                <div class="cand-preedit" id="candPreedit" data-i18n="cand_waiting">等待输入...</div>
+                <div class="cand-corrected" id="candCorrected"></div>
+                <div class="cand-pager" id="candPager">
+                  <button class="pg-btn" id="btnPrevPage">‹</button>
+                  <span id="pageLabel">1/1</span>
+                  <button class="pg-btn" id="btnNextPage">›</button>
+                </div>
+              </div>
+              <div class="cand-list horizontal" id="candList">
+                <div class="cand-placeholder" data-i18n="cand_placeholder"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="assoc-strip" id="assocStrip">
+            <span class="assoc-title" data-i18n="assoc_title">✨ 智能联想</span>
+            <div class="assoc-items" id="assocItems">
+              <span class="muted small" data-i18n="assoc_empty"></span>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-4">
+          <div class="glass-mini">
+            <div class="mini-label" data-i18n="stat_main_lbl"></div>
+            <div class="mini-val" id="statMainDict">--</div>
+            <div class="mini-sub" data-i18n="stat_main_sub"></div>
+          </div>
+          <div class="glass-mini">
+            <div class="mini-label" data-i18n="stat_bi_lbl"></div>
+            <div class="mini-val" id="statBigrams">--</div>
+            <div class="mini-sub" data-i18n="stat_bi_sub"></div>
+          </div>
+          <div class="glass-mini">
+            <div class="mini-label" data-i18n="stat_hw_lbl"></div>
+            <div class="mini-val" id="statStrokes">--</div>
+            <div class="mini-sub" data-i18n="stat_hw_sub"></div>
+          </div>
+          <div class="glass-mini">
+            <div class="mini-label" data-i18n="stat_priv_lbl"></div>
+            <div class="mini-val gold-text" data-i18n="stat_priv_val"></div>
+            <div class="mini-sub" data-i18n="stat_priv_sub"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: HANDWRITING -->
+      <section class="tab-pane" id="tab-handwriting">
+        <div class="glass-card">
+          <div class="card-head">
+            <div>
+              <h2 data-i18n="hw_title"></h2>
+              <p class="muted" data-i18n="hw_desc"></p>
+            </div>
+            <div class="btn-row">
+              <button class="btn-outline" id="btnHwUndo" data-i18n="btn_hw_undo"></button>
+              <button class="btn-outline" id="btnHwClear" data-i18n="btn_hw_clear"></button>
+            </div>
+          </div>
+
+          <div class="hw-layout">
+            <div class="hw-canvas-wrap">
+              <canvas id="hwCanvas" width="420" height="360"></canvas>
+              <div class="hw-stroke-info">
+                <span><span data-i18n="hw_detected_lbl"></span><strong id="hwStrokeSeq" class="gold-text" data-i18n="hw_none"></strong></span>
+                <span id="hwStrokeCount">0</span>
+              </div>
+            </div>
+            <div class="hw-results-wrap">
+              <div class="hw-res-head">
+                <span data-i18n="hw_cands_head"></span>
+                <label class="inline-check"><input type="checkbox" id="hwDirectInject" checked /> <span data-i18n="hw_direct_inject"></span></label>
+              </div>
+              <div class="hw-candidates" id="hwCandidates">
+                <div class="empty-hint" data-i18n="hw_empty_hint"></div>
+              </div>
+              <div class="hw-buffer-box">
+                <div class="muted small" data-i18n="hw_buffer_lbl"></div>
+                <div class="hw-output-row">
+                  <input type="text" id="hwOutputText" class="glass-input" data-i18n-placeholder="hw_output_ph" />
+                  <button class="btn-gold" id="btnHwSend" data-i18n="btn_hw_send"></button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: VOICE INPUT -->
+      <section class="tab-pane" id="tab-voice">
+        <div class="glass-card">
+          <div class="card-head">
+            <div>
+              <h2 data-i18n="voice_title"></h2>
+              <p class="muted" data-i18n="voice_desc"></p>
+            </div>
+            <div class="btn-row">
+              <button class="btn-outline" id="btnWinDictation" data-i18n="btn_win_dict"></button>
+            </div>
+          </div>
+
+          <div class="voice-stage">
+            <div class="voice-orb-wrap">
+              <button class="voice-mic-btn" id="btnVoiceToggle">
+                <span class="mic-icon">🎙️</span>
+                <span class="mic-label" id="voiceBtnLabel" data-i18n="voice_start"></span>
+              </button>
+              <div class="wave-bars" id="voiceWave">
+                <span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+              </div>
+              <div class="muted small" id="voiceStatusText" data-i18n="voice_ready_msg"></div>
+            </div>
+
+            <div class="voice-output-card">
+              <label class="field-label" data-i18n="voice_preview_lbl"></label>
+              <textarea id="voiceTranscript" rows="4" class="glass-input" data-i18n-placeholder="voice_transcript_ph"></textarea>
+              <div class="btn-row spread">
+                <label class="inline-check"><input type="checkbox" id="chkVoiceAutoPunc" checked /> <span data-i18n="voice_auto_punc"></span></label>
+                <div class="btn-row">
+                  <button class="btn-outline" id="btnVoiceClean" data-i18n="btn_voice_clean"></button>
+                  <button class="btn-gold" id="btnVoiceCommit" data-i18n="btn_voice_commit"></button>
+                </div>
+              </div>
+            </div>
+
+            <div class="whisper-box glass-sub">
+              <div class="sub-title" data-i18n="whisper_title"></div>
+              <div class="form-row">
+                <input type="text" id="whisperEndpoint" class="glass-input" placeholder="http://127.0.0.1:8178/inference" />
+                <button class="btn-outline" id="btnSaveVoiceCfg" data-i18n="btn_save_voice"></button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: EMOJI & KAOMOJI -->
+      <section class="tab-pane" id="tab-emoji">
+        <div class="glass-card">
+          <div class="card-head">
+            <div>
+              <h2 data-i18n="emoji_title"></h2>
+              <p class="muted" data-i18n="emoji_desc"></p>
+            </div>
+            <div class="search-box">
+              <input type="text" id="emojiSearch" class="glass-input" data-i18n-placeholder="emoji_search_ph" />
+            </div>
+          </div>
+
+          <div class="emoji-tabs" id="emojiTabs"></div>
+          <div class="emoji-grid" id="emojiGrid"></div>
+        </div>
+      </section>
+
+      <!-- TAB 5: CLIPBOARD HISTORY -->
+      <section class="tab-pane" id="tab-clipboard">
+        <div class="glass-card">
+          <div class="card-head">
+            <div>
+              <h2 data-i18n="clip_title"></h2>
+              <p class="muted" data-i18n="clip_desc"></p>
+            </div>
+            <div class="btn-row">
+              <input type="text" id="clipSearch" class="glass-input compact" data-i18n-placeholder="clip_search_ph" />
+              <button class="btn-outline" id="btnClipClear" data-i18n="btn_clip_clear"></button>
+            </div>
+          </div>
+
+          <div class="banner-warn hidden" id="clipPausedBanner" data-i18n="clip_paused_banner"></div>
+
+          <div class="clip-add-row">
+            <input type="text" id="clipManualInput" class="glass-input" data-i18n-placeholder="clip_add_ph" />
+            <button class="btn-gold" id="btnClipAdd" data-i18n="btn_clip_add"></button>
+          </div>
+
+          <div class="clip-list" id="clipList"></div>
+        </div>
+      </section>
+
+      <!-- TAB 6: QUICK PHRASES -->
+      <section class="tab-pane" id="tab-phrases">
+        <div class="glass-card">
+          <div class="card-head">
+            <div>
+              <h2 data-i18n="qp_title"></h2>
+              <p class="muted" data-i18n="qp_desc"></p>
+            </div>
+          </div>
+
+          <div class="phrase-editor glass-sub">
+            <div class="grid-3">
+              <div>
+                <label class="field-label" data-i18n="qp_trigger_lbl"></label>
+                <input type="text" id="qpTrigger" class="glass-input" data-i18n-placeholder="qp_trigger_ph" />
+              </div>
+              <div>
+                <label class="field-label" data-i18n="qp_cat_lbl"></label>
+                <input type="text" id="qpCategory" class="glass-input" data-i18n-placeholder="qp_cat_ph" />
+              </div>
+              <div>
+                <label class="field-label" data-i18n="qp_content_lbl"></label>
+                <input type="text" id="qpContent" class="glass-input" data-i18n-placeholder="qp_content_ph" />
+              </div>
+            </div>
+            <div class="btn-row end">
+              <button class="btn-gold" id="btnAddPhrase" data-i18n="btn_add_phrase"></button>
+            </div>
+          </div>
+
+          <div class="phrase-table-wrap">
+            <table class="glass-table">
+              <thead>
+                <tr>
+                  <th data-i18n="th_trigger"></th>
+                  <th data-i18n="th_category"></th>
+                  <th data-i18n="th_content"></th>
+                  <th data-i18n="th_status"></th>
+                  <th data-i18n="th_actions"></th>
+                </tr>
+              </thead>
+              <tbody id="phraseTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 7: INPUT SCHEMES, SHUANGPIN, FUZZY, AUTO-START -->
+      <section class="tab-pane" id="tab-engine">
+        <div class="glass-card">
+          <div class="card-head">
+            <div>
+              <h2 data-i18n="eng_title"></h2>
+              <p class="muted" data-i18n="eng_desc"></p>
+            </div>
+            <button class="btn-gold" id="btnSaveEngine" data-i18n="btn_save_engine"></button>
+          </div>
+
+          <div class="grid-2">
+            <div class="glass-sub">
+              <div class="sub-title" data-i18n="sub_core_mode"></div>
+              <div class="radio-cards" id="modeRadioGroup">
+                <label class="radio-card"><input type="radio" name="inputMode" value="pinyin" /><span><strong data-i18n="rm_pinyin_t"></strong><small data-i18n="rm_pinyin_d"></small></span></label>
+                <label class="radio-card"><input type="radio" name="inputMode" value="shuangpin" /><span><strong data-i18n="rm_sp_t"></strong><small data-i18n="rm_sp_d"></small></span></label>
+                <label class="radio-card"><input type="radio" name="inputMode" value="wubi86" /><span><strong data-i18n="rm_wb86_t"></strong><small data-i18n="rm_wb86_d"></small></span></label>
+                <label class="radio-card"><input type="radio" name="inputMode" value="wubi98" /><span><strong data-i18n="rm_wb98_t"></strong><small data-i18n="rm_wb98_d"></small></span></label>
+                <label class="radio-card"><input type="radio" name="inputMode" value="wubipinyin" /><span><strong data-i18n="rm_wbpy_t"></strong><small data-i18n="rm_wbpy_d"></small></span></label>
+              </div>
+
+              <div class="sub-title mt-16" data-i18n="sub_assist"></div>
+              <div class="toggle-list">
+                <label class="toggle-row"><span data-i18n="t_mixed"></span><input type="checkbox" id="chkMixedEnglish" /></label>
+                <label class="toggle-row"><span data-i18n="t_corr"></span><input type="checkbox" id="chkSmartCorrection" /></label>
+                <label class="toggle-row"><span data-i18n="t_assoc"></span><input type="checkbox" id="chkSmartAssociation" /></label>
+                <label class="toggle-row"><span data-i18n="t_emoji"></span><input type="checkbox" id="chkEmojiTrigger" /></label>
+                <label class="toggle-row"><span data-i18n="t_punc"></span><input type="checkbox" id="chkFullWidthPunc" /></label>
+              </div>
+
+              <!-- Optional Revocable Auto-Start Card -->
+              <div class="divider"></div>
+              <div class="sub-title" data-i18n="sub_autostart"></div>
+              <div class="autostart-box" id="autoStartCard">
+                <div class="as-status-line" id="asStatusLine"></div>
+                <div class="as-grid" id="asSurfaceGrid"></div>
+                <div class="muted small mt-8" id="asVerifiedAt"></div>
+                <div class="btn-row mt-12">
+                  <button class="btn-outline" id="btnAsEnable" data-i18n="btn_as_enable"></button>
+                  <button class="btn-danger-outline" id="btnAsRevoke" data-i18n="btn_as_revoke"></button>
+                  <button class="btn-mini-gold" id="btnAsVerify" data-i18n="btn_as_verify"></button>
+                </div>
+              </div>
+            </div>
+
+            <div class="glass-sub">
+              <div class="sub-title" data-i18n="sub_sp_layout"></div>
+              <select id="shuangpinSelect" class="glass-input mb-12">
+                <option value="xiaohe" data-i18n="sp_xiaohe"></option>
+                <option value="ziranma" data-i18n="sp_ziranma"></option>
+                <option value="microsoft" data-i18n="sp_microsoft"></option>
+                <option value="sogou" data-i18n="sp_sogou"></option>
+                <option value="abc" data-i18n="sp_abc"></option>
+              </select>
+              <div class="sp-keymap" id="spKeymap"></div>
+
+              <div class="sub-title mt-16" data-i18n="sub_fuzzy"></div>
+              <label class="toggle-row mb-8"><strong data-i18n="t_fuzzy_master"></strong><input type="checkbox" id="chkFuzzyMaster" /></label>
+              <div class="fuzzy-grid" id="fuzzyGrid">
+                <label class="fuzzy-chip"><input type="checkbox" data-fuzzy="z_zh" /> z ↔ zh</label>
+                <label class="fuzzy-chip"><input type="checkbox" data-fuzzy="c_ch" /> c ↔ ch</label>
+                <label class="fuzzy-chip"><input type="checkbox" data-fuzzy="s_sh" /> s ↔ sh</label>
+                <label class="fuzzy-chip"><input type="checkbox" data-fuzzy="l_n" /> l ↔ n</label>
+                <label class="fuzzy-chip"><input type="checkbox" data-fuzzy="f_h" /> f ↔ h</label>
+                <label class="fuzzy-chip"><input type="checkbox" data-fuzzy="r_l" /> r ↔ l</label>
+                <label class="fuzzy-chip"><input type="checkbox" data-fuzzy="k_g" /> k ↔ g</label>
+                <label class="fuzzy-chip"><input type="checkbox" data-fuzzy="an_ang" /> an ↔ ang</label>
+                <label class="fuzzy-chip"><input type="checkbox" data-fuzzy="en_eng" /> en ↔ eng</label>
+                <label class="fuzzy-chip"><input type="checkbox" data-fuzzy="in_ing" /> in ↔ ing</label>
+                <label class="fuzzy-chip"><input type="checkbox" data-fuzzy="ian_iang" /> ian ↔ iang</label>
+                <label class="fuzzy-chip"><input type="checkbox" data-fuzzy="uan_uang" /> uan ↔ uang</label>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 8: CLOUD LEXICON (DEFAULT OFF) & DICTIONARY SYNC -->
+      <section class="tab-pane" id="tab-dictsync">
+        <div class="glass-card">
+          <div class="card-head">
+            <div>
+              <h2 data-i18n="ds_title"></h2>
+              <p class="muted" data-i18n="ds_desc"></p>
+            </div>
+            <button class="btn-danger-outline" id="btnResetDefaults" data-i18n="btn_reset_defaults"></button>
+          </div>
+
+          <div class="grid-2">
+            <!-- Offline Packs & Strictly Opt-In Online Cloud -->
+            <div class="glass-sub">
+              <div class="sub-title" data-i18n="sub_offline_packs"></div>
+              <div class="pack-list" id="cloudPackList"></div>
+              <div class="btn-row mt-8 mb-16">
+                <button class="btn-outline" id="btnSaveOfflinePacks" data-i18n="btn_save_packs"></button>
+              </div>
+
+              <div class="divider"></div>
+              <div class="sub-title" data-i18n="sub_dict_update"></div>
+              <label class="toggle-row mb-12">
+                <span data-i18n="dict_update_toggle"></span>
+                <input type="checkbox" id="chkDictUpdate" />
+              </label>
+              <p class="disc-item" data-i18n="dict_update_note"></p>
+
+              <div class="divider"></div>
+              <div class="sub-title" data-i18n="sub_ota"></div>
+              <p class="disc-item" data-i18n="ota_note"></p>
+              <div class="btn-row mt-8">
+                <span class="muted small"><span data-i18n="ota_current"></span> <strong id="otaCurrentVersion">--</strong></span>
+                <button class="btn-outline" id="btnCheckUpdate" data-i18n="btn_check_update"></button>
+              </div>
+              <div class="sync-toast" id="otaStatusMsg"></div>
+              <div class="ota-progress" id="otaProgress" hidden>
+                <ol class="ota-steps" id="otaSteps">
+                  <li data-stage="checking" data-i18n="ota_step_check"></li>
+                  <li data-stage="downloading" data-i18n="ota_step_download"></li>
+                  <li data-stage="verifying" data-i18n="ota_step_verify"></li>
+                  <li data-stage="backing_up" data-i18n="ota_step_backup"></li>
+                  <li data-stage="installing" data-i18n="ota_step_install"></li>
+                  <li data-stage="done" data-i18n="ota_step_done"></li>
+                </ol>
+                <div class="ota-progress-head">
+                  <span class="ota-stage-label" id="otaStageLabel"></span>
+                  <span class="ota-percent" id="otaPercent">0%</span>
+                </div>
+                <div class="ota-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="otaBar">
+                  <div class="ota-bar-fill" id="otaBarFill"></div>
+                </div>
+                <div class="ota-progress-meta">
+                  <span id="otaSizeMeta"></span>
+                  <span id="otaSpeedMeta"></span>
+                  <span id="otaEtaMeta"></span>
+                </div>
+                <div class="btn-row mt-8">
+                  <span class="muted small" data-i18n="ota_bg_note"></span>
+                  <button class="btn-outline" id="btnCancelUpdate" data-i18n="ota_cancel" hidden></button>
+                </div>
+              </div>
+              <pre class="ota-notes" id="otaNotes" hidden></pre>
+              <p class="disc-item" id="otaApplyWarn" data-i18n="ota_apply_warn" hidden></p>
+              <div class="btn-row mt-8">
+                <button class="btn-gold" id="btnApplyUpdate" data-i18n="btn_apply_update" hidden></button>
+              </div>
+
+              <div class="divider"></div>
+              <div class="sub-title" data-i18n="sub_online_cloud"></div>
+              <div class="cloud-status-pill" id="cloudOnlineStatusBanner"></div>
+
+              <div class="disclosure-card" id="cloudDisclosureBox">
+                <div class="disc-title" data-i18n="cloud_disclosure_title"></div>
+                <p class="disc-item" data-i18n="cloud_disc_data"></p>
+                <p class="disc-item" data-i18n="cloud_disc_provider"></p>
+                <p class="disc-item" data-i18n="cloud_disc_purpose"></p>
+
+                <label class="field-label mt-8" data-i18n="cloud_provider_lbl"></label>
+                <select id="cloudProvider" class="glass-input mb-8">
+                  <option value="local_packs" data-i18n="cp_local"></option>
+                  <option value="google_ime_compat" data-i18n="cp_google"></option>
+                  <option value="custom_http" data-i18n="cp_custom"></option>
+                </select>
+                <input type="text" id="cloudCustomURL" class="glass-input mb-8" data-i18n-placeholder="cloud_custom_ph" />
+
+                <label class="toggle-row mb-12">
+                  <span data-i18n="cloud_consent_check"></span>
+                  <input type="checkbox" id="chkCloudConsent" />
+                </label>
+
+                <div class="btn-row">
+                  <button class="btn-gold" id="btnCloudEnable" data-i18n="btn_cloud_enable"></button>
+                  <button class="btn-danger-outline" id="btnCloudDisable" data-i18n="btn_cloud_disable"></button>
+                </div>
+              </div>
+
+              <div class="mt-16">
+                <div class="sub-title" data-i18n="sub_custom_dict"></div>
+                <textarea id="customDictText" rows="3" class="glass-input" data-i18n-placeholder="custom_dict_ph"></textarea>
+                <button class="btn-outline mt-8" id="btnImportCustomDict" data-i18n="btn_import_custom"></button>
+              </div>
+            </div>
+
+            <!-- Encrypted Sync -->
+            <div class="glass-sub">
+              <div class="sub-title" data-i18n="sub_sync"></div>
+              <label class="field-label" data-i18n="sync_pass_lbl"></label>
+              <input type="password" id="syncPassphrase" class="glass-input mb-12" data-i18n-placeholder="sync_pass_ph" />
+
+              <div class="btn-row mb-16">
+                <button class="btn-gold" id="btnExportBundle" data-i18n="btn_export_bundle"></button>
+                <label class="btn-outline file-btn"><span data-i18n="btn_import_bundle"></span><input type="file" id="fileImportBundle" accept=".jovqo,.json" hidden /></label>
+              </div>
+
+              <div class="divider"></div>
+              <div class="sub-title" data-i18n="sub_sync_folder"></div>
+              <div class="form-row mb-12">
+                <input type="text" id="syncFolderInput" class="glass-input" data-i18n-placeholder="sync_folder_ph" />
+                <button class="btn-outline" id="btnSyncFolder" data-i18n="btn_sync_folder"></button>
+              </div>
+
+              <div class="divider"></div>
+              <div class="sub-title" data-i18n="sub_webdav"></div>
+              <input type="text" id="webdavUrl" class="glass-input mb-8" data-i18n-placeholder="webdav_url_ph" />
+              <div class="grid-2 mb-8">
+                <input type="text" id="webdavUser" class="glass-input" data-i18n-placeholder="webdav_user_ph" />
+                <input type="password" id="webdavPass" class="glass-input" data-i18n-placeholder="webdav_pass_ph" />
+              </div>
+              <div class="btn-row spread">
+                <span class="muted small" id="lastSyncLabel"></span>
+                <button class="btn-gold" id="btnSyncWebDAV" data-i18n="btn_sync_webdav"></button>
+              </div>
+              <div class="sync-toast" id="syncStatusMsg"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 9: LIQUID GLASS THEME & PRIVACY STATEMENT / ZERO-TELEMETRY AUDITOR -->
+      <section class="tab-pane" id="tab-themeprivacy">
+        <div class="grid-2">
+          <!-- Theme Customizer -->
+          <div class="glass-card">
+            <div class="card-head">
+              <div>
+                <h2 data-i18n="tp_theme_title"></h2>
+                <p class="muted" data-i18n="tp_theme_desc"></p>
+              </div>
+              <button class="btn-gold" id="btnSaveTheme" data-i18n="btn_save_theme"></button>
+            </div>
+
+            <div class="preset-grid" id="themePresetGrid">
+              <button class="preset-card active" data-preset="pine_gold_glass">
+                <span class="swatch sw-pine"></span>
+                <strong data-i18n="pr_pine_t"></strong>
+                <small data-i18n="pr_pine_d"></small>
+              </button>
+              <button class="preset-card" data-preset="obsidian_pine_gold">
+                <span class="swatch sw-obsidian"></span>
+                <strong data-i18n="pr_obs_t"></strong>
+                <small data-i18n="pr_obs_d"></small>
+              </button>
+              <button class="preset-card" data-preset="mist_pine_gold">
+                <span class="swatch sw-mist"></span>
+                <strong data-i18n="pr_mist_t"></strong>
+                <small data-i18n="pr_mist_d"></small>
+              </button>
+              <button class="preset-card" data-preset="compact_gold">
+                <span class="swatch sw-compact"></span>
+                <strong data-i18n="pr_comp_t"></strong>
+                <small data-i18n="pr_comp_d"></small>
+              </button>
+            </div>
+
+            <div class="slider-group">
+              <label><span data-i18n="lbl_opacity"></span><strong id="valOpacity">82%</strong></label>
+              <input type="range" id="rngOpacity" min="45" max="96" value="82" />
+
+              <label><span data-i18n="lbl_blur"></span><strong id="valBlur">24px</strong></label>
+              <input type="range" id="rngBlur" min="8" max="40" value="24" />
+
+              <label><span data-i18n="lbl_font"></span><strong id="valFont">20px</strong></label>
+              <input type="range" id="rngFont" min="16" max="28" value="20" />
+
+              <label><span data-i18n="lbl_count"></span><strong id="valCount">7</strong></label>
+              <input type="range" id="rngCount" min="5" max="9" value="7" />
+            </div>
+
+            <div class="toggle-list mt-12">
+              <label class="toggle-row">
+                <span data-i18n="lbl_layout"></span>
+                <select id="selLayout" class="glass-input compact">
+                  <option value="horizontal" data-i18n="layout_h"></option>
+                  <option value="vertical" data-i18n="layout_v"></option>
+                </select>
+              </label>
+              <label class="toggle-row"><span data-i18n="lbl_glow"></span><input type="checkbox" id="chkLiquidGlow" checked /></label>
+            </div>
+
+            <!-- Unified Privacy Statement Summary -->
+            <div class="privacy-stmt-box mt-16">
+              <div class="sub-title" data-i18n="sub_privacy_stmt"></div>
+              <p class="ps-line" data-i18n="ps_1"></p>
+              <p class="ps-line" data-i18n="ps_2"></p>
+              <p class="ps-line" data-i18n="ps_3"></p>
+              <p class="ps-line" data-i18n="ps_4"></p>
+            </div>
+          </div>
+
+          <!-- Privacy Mode & Zero Telemetry Auditor -->
+          <div class="glass-card">
+            <div class="card-head">
+              <div>
+                <h2 data-i18n="tp_priv_title"></h2>
+                <p class="muted" data-i18n="tp_priv_desc"></p>
+              </div>
+              <button class="btn-gold" id="btnTogglePrivacyBig" data-i18n="btn_toggle_priv_big"></button>
+            </div>
+
+            <div class="privacy-kpi-row kpi-4">
+              <div class="kpi-box">
+                <span data-i18n="kpi_tele"></span>
+                <strong class="gold-text" id="kpiTelemetry">0</strong>
+              </div>
+              <div class="kpi-box">
+                <span data-i18n="kpi_cloud"></span>
+                <strong class="gold-text" id="kpiCloudCalls">0</strong>
+              </div>
+              <div class="kpi-box">
+                <span data-i18n="kpi_blocked"></span>
+                <strong id="kpiBlocked">0</strong>
+              </div>
+              <div class="kpi-box">
+                <span data-i18n="kpi_learn"></span>
+                <strong id="kpiLearning"></strong>
+              </div>
+            </div>
+
+            <div class="toggle-list mt-12">
+              <label class="toggle-row"><span data-i18n="t_pause_learn"></span><input type="checkbox" id="chkPauseLearn" checked /></label>
+              <label class="toggle-row"><span data-i18n="t_pause_clip"></span><input type="checkbox" id="chkPauseClip" checked /></label>
+              <label class="toggle-row"><span data-i18n="t_block_net"></span><input type="checkbox" id="chkBlockNet" checked /></label>
+              <label class="toggle-row"><span data-i18n="t_filter_secret"></span><input type="checkbox" id="chkFilterSecret" checked /></label>
+            </div>
+
+            <div class="btn-row mt-12">
+              <button class="btn-outline" id="btnSavePrivacy" data-i18n="btn_save_privacy"></button>
+              <button class="btn-danger-outline" id="btnWipeHistory" data-i18n="btn_wipe_history"></button>
+            </div>
+
+            <div class="sub-title mt-16" data-i18n="sub_audit_log"></div>
+            <div class="audit-log" id="auditLogList"></div>
+
+            <div class="brand-credit-box mt-16">
+              <div class="credit-title" data-i18n="credit_title"></div>
+              <div class="credit-meta" data-i18n="credit_meta"></div>
+              <div class="credit-sub" data-i18n="credit_sub"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div class="toast-host" id="toastHost"></div>
+  <script src="i18n.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

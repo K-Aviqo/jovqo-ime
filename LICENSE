@@ -1,0 +1,117 @@
+JOVQO 中文输入法 (JOVQO Chinese IME)
+Copyright (C) 2026 JOVQO · Author: JOVQO
+
+========================================================================
+PART 1: PROJECT LICENSE (GNU General Public License v3.0 or later)
+========================================================================
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+Because JOVQO 中文输入法 bundles and compiles dictionary datasets licensed
+under Apache-2.0, LGPL-2.1-or-later, LGPL-3.0, GPL-3.0-or-later, and
+SCOWL Permissive / Public Domain terms (listed in full below), the
+combined distribution is released under GNU GPL v3.0 or later to ensure
+full legal compatibility across all upstream licenses.
+
+========================================================================
+PART 2: DICTIONARY & DATASET SOURCES, ATTRIBUTIONS, AND LICENSES
+========================================================================
+
+The embedded compressed dictionary assets in `internal/data/assets/`
+(compiled via `scripts/build_dictionaries.py`) incorporate data derived
+from the following open-source projects. All original copyrights and
+attributions are preserved below:
+
+1. Simplified Chinese Pinyin Dictionary & Bigrams
+   (`internal/data/assets/pinyin.tsv.gz`, `internal/data/assets/bigrams.tsv.gz`)
+   a) rime-pinyin-simp (pinyin_simp.dict.yaml)
+      - Source: https://github.com/rime/rime-pinyin-simp
+      - Derived from: Android Open Source Project (AOSP) PinyinIME
+      - Attribution: Gong Chen <chen.sst@gmail.com>; The Android Open Source Project
+      - License: Apache License, Version 2.0 (Apache-2.0)
+        http://www.apache.org/licenses/LICENSE-2.0
+   b) libime Simplified Chinese Dictionary (sc.dict)
+      - Source: https://github.com/fcitx/libime (https://download.fcitx-im.org/data)
+      - Attribution: Weng Xuetian (CSSlayer) <wengxt@gmail.com>
+      - License: GNU Lesser General Public License v2.1 or later (LGPL-2.1-or-later)
+        https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html
+
+2. Wubi 86 Code Table (`internal/data/assets/wubi86.tsv.gz`)
+   - Upstream: rime-wubi (wubi86.dict.yaml)
+   - Source: https://github.com/rime/rime-wubi
+   - Attribution: Gong Chen <chen.sst@gmail.com>, Yu Yuwei (acevery) <acevery@gmail.com>,
+     Chen Xing <cxcxcxcx@gmail.com>, Wozy <wozy.in@gmail.com>;
+     based on original Wubi86 encoding rules by 王永民 (Wang Yongmin, Public Domain)
+   - License: GNU Lesser General Public License v3.0 (LGPL-3.0)
+     https://www.gnu.org/licenses/lgpl-3.0.html
+
+3. Wubi 98 Code Table (`internal/data/assets/wubi98.tsv.gz`)
+   - Upstream: fcitx5-table-extra (fcitx5-table-wubi98 / wubi98.main.dict)
+   - Source: https://download.fcitx-im.org/fcitx5/fcitx5-table-extra/
+   - Attribution: Weng Xuetian <wengxt@gmail.com>
+   - License: GNU General Public License v3.0 or later (GPL-3.0-or-later);
+     upstream states all clean-room table data files are in the Public Domain.
+
+4. Chinese Character Stroke-Order Database (`internal/data/assets/strokes.tsv.gz`)
+   - Upstream: rime-stroke (stroke.dict.yaml)
+   - Source: https://github.com/rime/rime-stroke
+   - Attribution: 四季的風, 雪齋 <leoyoontsaw@gmail.com>, Kunki Chou <cokunhui@gmail.com>,
+     Gong Chen <chen.sst@gmail.com>;
+     primary stroke table derived from CNS11643 (中華民國國家發展委員會中文標準交換碼全字庫,
+     https://www.cns11643.gov.tw/) and supplementary data from 北大中文論壇
+     (孙海峰, 徐孟罗, 唐捺之, 谢振斌)
+   - License: GNU Lesser General Public License v3.0 (LGPL-3.0)
+
+5. Chinese Keyword-to-Emoji Mapping (`internal/data/assets/emoji.tsv.gz`)
+   - Upstream: rime-emoji (opencc/emoji_word.txt)
+   - Source: https://github.com/rime/rime-emoji
+   - Attribution: 雪齋 <leoyoontsaw@gmail.com>, Kunki Chou, Gong Chen <chen.sst@gmail.com>
+   - License: GNU Lesser General Public License v3.0 (LGPL-3.0)
+
+6. English Mixed-Input Word List (`internal/data/assets/english.tsv.gz`)
+   - Upstream: SCOWL (Spell Checker Oriented Word Lists) / Debian `wamerican`
+   - Source: http://wordlist.sourceforge.net/
+   - Attribution: Copyright 2000-2011 Kevin Atkinson <kevina@users.sourceforge.net>;
+     Alan Beale <biljir@pobox.com>; Grady Ward (Moby Words II, Public Domain);
+     Brian Kelk
+   - License: SCOWL Permissive License & Public Domain:
+     "Permission to use, copy, modify, distribute and sell these word lists,
+     the associated scripts, the output created from the scripts, and its
+     documentation for any purpose is hereby granted without fee, provided that
+     the above copyright notice appears in all copies and that both that
+     copyright notice and this permission notice appear in supporting
+     documentation. Kevin Atkinson makes no representations about the
+     suitability of this array for any purpose. It is provided 'as is' without
+     express or implied warranty."
+
+7. JOVQO Curated Domain Cloud Packs & Brand Entries
+   (`internal/data/assets/cloud_packs.json.gz` and curated additions in
+   `scripts/build_dictionaries.py`)
+   - Copyright (C) 2026 JOVQO · Author: JOVQO
+   - License: GNU General Public License v3.0 or later (GPL-3.0-or-later)
+
+========================================================================
+PART 3: FULL LICENSE TEXT REFERENCES
+========================================================================
+
+- GNU General Public License v3.0 (GPL-3.0):
+  https://www.gnu.org/licenses/gpl-3.0.txt
+- GNU Lesser General Public License v3.0 (LGPL-3.0):
+  https://www.gnu.org/licenses/lgpl-3.0.txt
+- GNU Lesser General Public License v2.1 (LGPL-2.1):
+  https://www.gnu.org/licenses/old-licenses/lgpl-2.1.txt
+- Apache License 2.0 (Apache-2.0):
+  https://www.apache.org/licenses/LICENSE-2.0.txt
+- Complete GPL-3.0 / LGPL-3.0 / Apache-2.0 texts are also available in
+  THIRD_PARTY_LICENSES.md included alongside this LICENSE file.
