@@ -46,8 +46,17 @@ type Progress struct {
 	SpeedBps    float64 `json:"speed_bps"`
 	ETASeconds  float64 `json:"eta_seconds"`
 	Cancellable bool    `json:"cancellable"`
-	Error       string  `json:"error,omitempty"`
-	UpdatedAt   string  `json:"updated_at,omitempty"`
+	// Cancelling is true after the user asked to cancel but before
+	// the run has actually unwound to StageCancelled, so the UI can
+	// show "cancelling…" and keep the cancel button disabled instead
+	// of snapping back to a cancellable-looking download.
+	Cancelling bool   `json:"cancelling,omitempty"`
+	Error      string `json:"error,omitempty"`
+	UpdatedAt  string `json:"updated_at,omitempty"`
+	// Seq increases monotonically with every snapshot this process
+	// reports, so the UI can drop out-of-order poll responses instead
+	// of letting a stale idle/terminal snapshot hide a live card.
+	Seq uint64 `json:"seq"`
 }
 
 // Active reports whether an update is currently running.
@@ -82,10 +91,12 @@ func percentOf(downloaded, total int64) float64 {
 // the in-flight run, so the HTTP layer can expose progress polling and
 // a cancel endpoint while apply runs. Safe for concurrent use.
 type Tracker struct {
-	mu     sync.Mutex
-	cur    Progress
-	cancel context.CancelFunc
-	now    func() time.Time
+	mu         sync.Mutex
+	cur        Progress
+	cancel     context.CancelFunc
+	cancelling bool
+	seq        uint64
+	now        func() time.Time
 }
 
 func NewTracker() *Tracker {
@@ -97,7 +108,8 @@ func NewTracker() *Tracker {
 func (t *Tracker) Begin(version string, cancel context.CancelFunc) {
 	t.mu.Lock()
 	t.cancel = cancel
-	t.cur = Progress{Stage: StageIdle, ETASeconds: -1} // no stale version/source from a prior run
+	t.cancelling = false
+	t.cur = Progress{Stage: StageIdle, ETASeconds: -1, Seq: t.seq} // no stale version/source from a prior run
 	t.mu.Unlock()
 	t.Report(Progress{Stage: StageChecking, Version: version, ETASeconds: -1, Cancellable: true})
 }
@@ -106,7 +118,7 @@ func (t *Tracker) Begin(version string, cancel context.CancelFunc) {
 // caller left it unset during a byte-counted stage), UpdatedAt, and
 // clearing the cancel hook at terminal stages.
 func (t *Tracker) Report(p Progress) {
-	if p.Percent == 0 && p.Total > 0 && p.Stage != StageDone {
+	if p.Percent == 0 && p.Total > 0 && (p.Stage == StageDownloading || p.Stage == StageVerifying) {
 		p.Percent = percentOf(p.Downloaded, p.Total)
 	}
 	if p.Stage == StageDone {
@@ -134,6 +146,29 @@ func (t *Tracker) Report(p Progress) {
 	if p.Source == "" {
 		p.Source = t.cur.Source
 	}
+	// Keep the verified package size across backup/install/done
+	// reports that omit byte counts (downloading reports are exempt:
+	// a source switch deliberately resets progress to zero).
+	switch p.Stage {
+	case StageBackingUp, StageInstalling, StageDone, StageFailed, StageCancelled:
+		if p.Downloaded == 0 {
+			p.Downloaded = t.cur.Downloaded
+		}
+		if p.Total == 0 {
+			p.Total = t.cur.Total
+		}
+	}
+	if !p.Active() {
+		t.cancelling = false
+	}
+	if t.cancelling {
+		// Late byte-count reports from the aborting download must not
+		// resurrect a cancellable-looking state.
+		p.Cancellable = false
+		p.Cancelling = true
+	}
+	t.seq++
+	p.Seq = t.seq
 	t.cur = p
 	if !p.Active() {
 		t.cancel = nil
@@ -154,7 +189,17 @@ func (t *Tracker) Snapshot() Progress {
 func (t *Tracker) Cancel() bool {
 	t.mu.Lock()
 	cancel := t.cancel
-	cancellable := t.cur.Cancellable && t.cur.Active()
+	cancellable := t.cur.Cancellable && t.cur.Active() && !t.cancelling
+	if cancellable {
+		// Mark immediately: the snapshot returned to the caller (and
+		// any poll before the run unwinds) already shows cancelling
+		// and no longer offers cancel.
+		t.cancelling = true
+		t.cur.Cancellable = false
+		t.cur.Cancelling = true
+		t.seq++
+		t.cur.Seq = t.seq
+	}
 	t.mu.Unlock()
 	if cancel == nil || !cancellable {
 		return false

@@ -259,3 +259,57 @@ func randString(n int) string {
 	_, _ = r.Read(b)
 	return string(b)
 }
+
+// Seq must increase with every snapshot (including Cancel's immediate
+// cancelling mark) so the UI can drop out-of-order poll responses, and
+// a cancel must be visible in the snapshot at once — not only after
+// the run unwinds — without late download reports resurrecting a
+// cancellable state.
+func TestTrackerSeqMonotonicAndCancelling(t *testing.T) {
+	tr := NewTracker()
+	_, cancel := context.WithCancel(context.Background())
+	tr.Begin("9.9.9", cancel)
+	first := tr.Snapshot()
+	if first.Stage != StageChecking || first.Seq == 0 {
+		t.Fatalf("begin snapshot wrong: %+v", first)
+	}
+	tr.Report(Progress{Stage: StageDownloading, Downloaded: 10, Total: 100, ETASeconds: 1, Cancellable: true})
+	dl := tr.Snapshot()
+	if dl.Seq <= first.Seq {
+		t.Fatalf("seq not monotonic: begin=%d downloading=%d", first.Seq, dl.Seq)
+	}
+	if !tr.Cancel() {
+		t.Fatal("downloading should be cancellable")
+	}
+	cancelling := tr.Snapshot()
+	if !cancelling.Cancelling || cancelling.Cancellable || cancelling.Seq <= dl.Seq {
+		t.Fatalf("cancel not marked immediately: %+v", cancelling)
+	}
+	if tr.Cancel() {
+		t.Fatal("second cancel while cancelling must be refused")
+	}
+	// Late byte-count report from the aborting download.
+	tr.Report(Progress{Stage: StageDownloading, Downloaded: 20, Total: 100, ETASeconds: 1, Cancellable: true})
+	late := tr.Snapshot()
+	if !late.Cancelling || late.Cancellable || late.Seq <= cancelling.Seq {
+		t.Fatalf("late report resurrected cancellable state: %+v", late)
+	}
+	tr.Report(Progress{Stage: StageCancelled, Percent: 20, ETASeconds: -1, Error: "context canceled"})
+	done := tr.Snapshot()
+	if done.Cancelling || done.Cancellable || done.Seq <= late.Seq {
+		t.Fatalf("terminal snapshot wrong: %+v", done)
+	}
+	// Package size survives byte-less terminal reports.
+	tr.Report(Progress{Stage: StageVerifying, Downloaded: 100, Total: 100, Percent: 100, ETASeconds: -1, Cancellable: true})
+	tr.Report(Progress{Stage: StageDone, ETASeconds: 0})
+	if snap := tr.Snapshot(); snap.Downloaded != 100 || snap.Total != 100 || snap.Percent != 100 {
+		t.Fatalf("done snapshot lost package size: %+v", snap)
+	}
+	// A new run starts clean but keeps seq monotonic across runs.
+	_, cancel2 := context.WithCancel(context.Background())
+	tr.Begin("9.9.10", cancel2)
+	next := tr.Snapshot()
+	if next.Cancelling || next.Version != "9.9.10" || next.Seq <= done.Seq {
+		t.Fatalf("new run snapshot wrong: %+v (prev seq %d)", next, done.Seq)
+	}
+}

@@ -23,7 +23,7 @@ window.JOVQO_I18N = {
     side_cloud_label: '在线云候选',
     side_cloud_off: '已关闭（零外联）',
     side_cloud_on: '已主动开启',
-    version_line: 'JOVQO IME v1.1.3 (TSF) · © JOVQO / JOVQO',
+    version_line: 'JOVQO IME v1.1.4 (TSF) · © JOVQO / JOVQO',
 
     lang_cn: '中',
     lang_en: '英',
@@ -223,6 +223,8 @@ window.JOVQO_I18N = {
     ota_stage_cancelled: '已取消更新，未做任何更改。',
     ota_done_version: '已更新到 v{v}，JOVQO 将自动重启。',
     ota_cancel: '取消更新',
+    ota_cancelling: '正在取消更新…',
+    ota_cancel_refused: '已进入备份/安装阶段，无法取消，更新将完成或自动回滚。',
     ota_size_meta: '已下载 {done} / {total}',
     ota_speed_meta: '速度 {speed}',
     ota_eta_meta: '剩余 {eta}',
@@ -304,7 +306,7 @@ window.JOVQO_I18N = {
     ps_3: '• 第三方服务：仅在用户明确阅读明示并主动勾选同意后才访问所选云候选或自建 WebDAV，关闭即停零重试。',
     ps_4: '• 开关与撤销：支持一键关闭云候选、一键隐私模式、一键撤销开机自启并清理全部残留、以及彻底卸载。',
 
-    credit_title: 'JOVQO 中文输入法 v1.1.3 · Windows TSF 系统级架构',
+    credit_title: 'JOVQO 中文输入法 v1.1.4 · Windows TSF 系统级架构',
     credit_meta: '母品牌：JOVQO  |  JOVQO  |  协议：GPL-3.0-or-later（词库归属详见 LICENSE）',
     credit_sub: '系统切换：Win+Space 选择 JOVQO 中文输入法 · Shift 切换中/英 · Ctrl+Shift+P 隐私模式 · Ctrl+Shift+H 手写 · Ctrl+Shift+M 语音 · Ctrl+Shift+E 表情 · Ctrl+Shift+V 剪贴板',
 
@@ -361,7 +363,7 @@ window.JOVQO_I18N = {
     side_cloud_label: 'Online Cloud',
     side_cloud_off: 'OFF (Zero Outbound)',
     side_cloud_on: 'Opted-In ON',
-    version_line: 'JOVQO IME v1.1.3 (TSF) · © JOVQO / K',
+    version_line: 'JOVQO IME v1.1.4 (TSF) · © JOVQO / K',
 
     lang_cn: 'CN',
     lang_en: 'EN',
@@ -561,6 +563,8 @@ window.JOVQO_I18N = {
     ota_stage_cancelled: 'Update cancelled; nothing was changed.',
     ota_done_version: 'Updated to v{v}. JOVQO will restart automatically.',
     ota_cancel: 'Cancel Update',
+    ota_cancelling: 'Cancelling update…',
+    ota_cancel_refused: 'Backup/install has started and cannot be cancelled; the update will finish or roll back automatically.',
     ota_size_meta: 'Downloaded {done} / {total}',
     ota_speed_meta: 'Speed {speed}',
     ota_eta_meta: '{eta} remaining',
@@ -642,7 +646,7 @@ window.JOVQO_I18N = {
     ps_3: '• Third-Party Services: Online cloud or WebDAV connects only after explicit disclosure & opt-in; disabling stops all connections with zero retries.',
     ps_4: '• Controls & Revocation: One-click cloud off, Privacy Mode, auto-start revoke with 5-surface residual verification, data wipe, and clean uninstall.',
 
-    credit_title: 'JOVQO Chinese IME v1.1.3 · Windows TSF System Architecture',
+    credit_title: 'JOVQO Chinese IME v1.1.4 · Windows TSF System Architecture',
     credit_meta: 'Brand: JOVQO  |  Author: K  |  License: GPL-3.0-or-later (See LICENSE for dictionary attributions)',
     credit_sub: 'System Switch: Win+Space for JOVQO IME · Shift CN/EN · Ctrl+Shift+P Privacy · Ctrl+Shift+H Handwriting · Ctrl+Shift+M Voice · Ctrl+Shift+E Emoji · Ctrl+Shift+V Clipboard',
 

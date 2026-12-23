@@ -148,7 +148,10 @@ func (a *App) handleOTAApply(w http.ResponseWriter, r *http.Request) {
 	if installDir == "" {
 		exe, err := os.Executable()
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
+			tracker.Report(ota.Progress{Stage: ota.StageFailed, Version: check.LatestVersion, Percent: 100, ETASeconds: -1, Error: err.Error()})
+			writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
+				"ok": false, "check": check, "progress": tracker.Snapshot(), "error": err.Error(),
+			})
 			return
 		}
 		installDir = filepath.Dir(exe)
@@ -164,7 +167,7 @@ func (a *App) handleOTAApply(w http.ResponseWriter, r *http.Request) {
 		tracker.Report(ota.Progress{Stage: ota.StageFailed, Version: check.LatestVersion, Percent: 100, ETASeconds: -1,
 			Error: "OTA apply is only supported on Windows"})
 		writeJSON(w, http.StatusNotImplemented, map[string]interface{}{
-			"ok": false, "check": check,
+			"ok": false, "check": check, "progress": tracker.Snapshot(),
 			"error": "OTA apply is only supported on Windows; package verified and staged at " + staged,
 		})
 		return
@@ -178,8 +181,11 @@ func (a *App) handleOTAApply(w http.ResponseWriter, r *http.Request) {
 		OnProgress:    tracker.Report,
 	})
 	if err != nil {
+		// Apply reports StageFailed via OnProgress; include the
+		// snapshot so the UI renders the terminal card from this
+		// response instead of polling a possibly stale state.
 		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
-			"ok": false, "check": check, "error": err.Error(),
+			"ok": false, "check": check, "progress": tracker.Snapshot(), "error": err.Error(),
 		})
 		return
 	}
@@ -190,8 +196,13 @@ func (a *App) handleOTAApply(w http.ResponseWriter, r *http.Request) {
 			launch = launchUpdaterScript
 		}
 		if err := launch(applied.ScriptPath); err != nil {
+			// Apply already reported StageDone for the staged script;
+			// correct the snapshot to failed so no UI keeps showing a
+			// successful update that never actually started.
+			tracker.Report(ota.Progress{Stage: ota.StageFailed, Version: check.LatestVersion, Percent: 100, ETASeconds: -1,
+				Error: "updater script staged but could not start: " + err.Error()})
 			writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
-				"ok": false, "check": check, "apply": applied,
+				"ok": false, "check": check, "apply": applied, "progress": tracker.Snapshot(),
 				"error": "updater script staged but could not start: " + err.Error(),
 			})
 			return

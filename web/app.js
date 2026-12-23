@@ -17,6 +17,13 @@
     ota: null,
     otaProgress: null,
     otaPollTimer: null,
+    otaPollGen: 0,
+    otaPollInFlight: false,
+    otaBusy: false,
+    otaSawActive: false,
+    otaCancelling: false,
+    otaLastSeq: 0,
+    otaRenderKey: '',
     otaLastStage: null,
 
     // Live Sandbox IME session
@@ -73,7 +80,10 @@
     const resp = await fetch(path, opts);
     const data = await resp.json();
     if (!resp.ok) {
-      throw new Error(data.error || `HTTP ${resp.status}`);
+      const err = new Error(data.error || `HTTP ${resp.status}`);
+      err.status = resp.status;
+      err.data = data; // carries e.g. the authoritative OTA progress snapshot
+      throw err;
     }
     return data;
   }
@@ -115,6 +125,7 @@
       applyI18nDOM();
       syncAllUI();
       bindEvents();
+      resumeOTAProgressIfActive(); // reopening the page mid-update must show the card again
       initHandwritingCanvas();
       handleHashNavigation();
       refreshClipboard();
@@ -959,6 +970,10 @@
   function renderOTA() {
     const verEl = $('otaCurrentVersion');
     if (verEl) verEl.textContent = state.version ? 'v' + state.version : '--';
+    // A config/language refresh mid-update must not overwrite the
+    // in-flight status or resurrect the apply button; the progress
+    // card itself is re-rendered from state.otaProgress separately.
+    if (state.otaBusy) return;
     const statusEl = $('otaStatusMsg');
     const notesEl = $('otaNotes');
     const warnEl = $('otaApplyWarn');
@@ -1005,12 +1020,62 @@
     return Math.floor(sec / 60) + 'm ' + (sec % 60) + 's';
   }
 
-  function renderOTAProgress(prog) {
+  const OTA_ACTIVE_STAGES = ['checking', 'downloading', 'verifying', 'backing_up', 'installing'];
+  function otaIsActive(prog) { return !!prog && OTA_ACTIVE_STAGES.includes(prog.stage); }
+  function otaIsTerminal(prog) { return !!prog && ['done', 'failed', 'cancelled'].includes(prog.stage); }
+
+  // Synchronous optimistic card: rendered in the click handler itself,
+  // before any fetch, so confirming an update always shows progress
+  // immediately — even if the first poll races the server starting the
+  // run and returns a stale idle/terminal snapshot from a previous run.
+  function showOTAProgressOptimistic(version) {
+    state.otaBusy = true;
+    state.otaSawActive = false;
+    state.otaCancelling = false;
+    state.otaLastSeq = 0;
+    state.otaLastStage = 'checking';
+    renderOTAProgress({
+      stage: 'checking', version: version || '', downloaded: 0, total: 0,
+      percent: 0, speed_bps: 0, eta_seconds: -1, cancellable: false,
+    }, true);
+    const box = $('otaProgress');
+    if (box && box.scrollIntoView) box.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }
+
+  function renderOTAProgress(prog, force) {
     const box = $('otaProgress');
     if (!box) return;
+    if (!prog || prog.stage === 'idle') {
+      // A stale pre-start snapshot must never swallow the card while a
+      // check/apply is in flight locally.
+      if (state.otaBusy && !force) return;
+      state.otaProgress = prog || null;
+      state.otaRenderKey = '';
+      box.hidden = true;
+      return;
+    }
+    // Stale terminal snapshot from a previous run, seen before this
+    // run's first active snapshot: ignore it, keep the optimistic card.
+    if (!force && state.otaBusy && otaIsTerminal(prog) && !state.otaSawActive) return;
+    // Out-of-order poll response: never go backwards.
+    if (!force && prog.seq && state.otaLastSeq && prog.seq < state.otaLastSeq) return;
+    if (prog.seq) state.otaLastSeq = Math.max(state.otaLastSeq || 0, prog.seq);
+    if (!prog.version && state.otaProgress && state.otaProgress.version) {
+      prog = Object.assign({}, prog, { version: state.otaProgress.version });
+    }
+    if (otaIsActive(prog)) state.otaSawActive = true;
+    if (prog.cancelling) state.otaCancelling = true;
+    if (otaIsTerminal(prog)) state.otaCancelling = false;
     state.otaProgress = prog;
-    if (!prog || prog.stage === 'idle') { box.hidden = true; return; }
     box.hidden = false;
+    // Throttle DOM writes: skip re-rendering an unchanged snapshot
+    // (language is in the key so a zh/en toggle still re-labels).
+    const renderKey = [state.lang, prog.stage, prog.version || '',
+      Math.round((prog.percent || 0) * 10), prog.downloaded || 0, prog.total || 0,
+      Math.round((prog.speed_bps || 0) / 1024), Math.round(prog.eta_seconds == null ? -1 : prog.eta_seconds),
+      prog.cancellable ? 1 : 0, state.otaCancelling ? 1 : 0, prog.error || ''].join('|');
+    if (!force && renderKey === state.otaRenderKey) return;
+    state.otaRenderKey = renderKey;
     const stage = prog.stage;
     if (OTA_STAGE_ORDER.includes(stage)) state.otaLastStage = stage;
     const activeStage = OTA_STAGE_ORDER.includes(stage) ? stage : (state.otaLastStage || 'checking');
@@ -1023,9 +1088,15 @@
     let label = t('ota_stage_' + stage) || stage;
     if (stage === 'failed') label = label.replace('{msg}', prog.error || '');
     if (stage === 'done' && prog.version) label = t('ota_done_version').replace('{v}', prog.version);
+    if (state.otaCancelling && otaIsActive(prog)) label = t('ota_cancelling');
     $('otaStageLabel').textContent = label;
-    const indeterminate = stage === 'downloading' && !prog.total;
     const pct = Math.max(0, Math.min(100, prog.percent || 0));
+    // Stages without a meaningful percent get a moving indeterminate
+    // bar instead of a frozen 0%/100% that looks like nothing happens
+    // (checking can take a while when mirrors are tried in turn).
+    const indeterminate = stage === 'checking'
+      || (stage === 'downloading' && !prog.total)
+      || ((stage === 'backing_up' || stage === 'installing') && (pct <= 0 || pct >= 100));
     $('otaPercent').textContent = indeterminate ? '…' : Math.round(pct) + '%';
     const bar = $('otaBar');
     bar.classList.toggle('indeterminate', indeterminate);
@@ -1042,30 +1113,98 @@
       ? t('ota_eta_meta').replace('{eta}', fmtETA(prog.eta_seconds))
       : '';
     const cancelBtn = $('btnCancelUpdate');
-    if (cancelBtn) cancelBtn.hidden = !prog.cancellable;
+    if (cancelBtn) {
+      cancelBtn.hidden = !(prog.cancellable || state.otaCancelling);
+      cancelBtn.disabled = state.otaCancelling;
+      cancelBtn.textContent = t(state.otaCancelling ? 'ota_cancelling' : 'ota_cancel');
+    }
   }
 
-  async function pollOTAProgressOnce() {
+  async function pollOTAProgressOnce(gen) {
+    if (state.otaPollInFlight) return state.otaProgress;
+    state.otaPollInFlight = true;
     try {
       const prog = await api('/api/ota/progress', 'GET');
-      renderOTAProgress(prog);
+      if (gen === undefined || gen === state.otaPollGen) {
+        renderOTAProgress(prog);
+        if (otaIsTerminal(prog) && state.otaSawActive && !state.otaBusy) {
+          // Resumed (page reopened) run finished: stop and free the UI.
+          stopOTAProgressPolling();
+          const checkBtn = $('btnCheckUpdate');
+          const applyBtn = $('btnApplyUpdate');
+          if (checkBtn) checkBtn.disabled = false;
+          if (applyBtn) applyBtn.disabled = false;
+          const statusEl = $('otaStatusMsg');
+          if (statusEl && prog.stage === 'cancelled') statusEl.textContent = t('ota_stage_cancelled');
+          if (statusEl && prog.stage === 'failed') statusEl.textContent = t('ota_failed').replace('{msg}', prog.error || '');
+        }
+      }
       return prog;
-    } catch (e) { return null; }
+    } catch (e) { return null; } finally { state.otaPollInFlight = false; }
+  }
+  // Final authoritative poll after the apply/check request settled:
+  // wait out any in-flight poll first so its (now stale) response
+  // cannot be the last thing rendered.
+  async function pollOTAProgressFinal() {
+    while (state.otaPollInFlight) await new Promise((r) => setTimeout(r, 50));
+    return pollOTAProgressOnce();
   }
   function startOTAProgressPolling() {
     stopOTAProgressPolling();
-    pollOTAProgressOnce();
-    state.otaPollTimer = setInterval(pollOTAProgressOnce, 500);
+    const gen = state.otaPollGen;
+    const tick = async () => {
+      await pollOTAProgressOnce(gen);
+      if (gen !== state.otaPollGen) return;
+      // setTimeout chain, not setInterval: the next poll is scheduled
+      // only after the previous finished, so slow polls never overlap
+      // or pile up and a stale snapshot cannot land after a newer one.
+      state.otaPollTimer = setTimeout(tick, 500);
+    };
+    tick();
   }
   function stopOTAProgressPolling() {
-    if (state.otaPollTimer) { clearInterval(state.otaPollTimer); state.otaPollTimer = null; }
+    state.otaPollGen = (state.otaPollGen || 0) + 1;
+    if (state.otaPollTimer) { clearTimeout(state.otaPollTimer); state.otaPollTimer = null; }
+  }
+  // Page (re)opened while an update is already running (started in
+  // another tab, or before a refresh): show the card and resume
+  // polling instead of leaving the update invisible.
+  async function resumeOTAProgressIfActive() {
+    try {
+      const prog = await api('/api/ota/progress', 'GET');
+      if (!otaIsActive(prog)) return;
+      state.otaSawActive = true;
+      renderOTAProgress(prog, true);
+      const checkBtn = $('btnCheckUpdate');
+      const applyBtn = $('btnApplyUpdate');
+      if (checkBtn) checkBtn.disabled = true;
+      if (applyBtn) applyBtn.disabled = true;
+      startOTAProgressPolling();
+    } catch (e) { /* server not ready yet; card stays hidden */ }
   }
   async function cancelUpdate() {
+    if (state.otaCancelling) return;
     const btn = $('btnCancelUpdate');
-    if (btn) btn.disabled = true;
-    try { await api('/api/ota/cancel', 'POST', {}); } catch (e) { /* already past cancellable stage */ }
+    const statusEl = $('otaStatusMsg');
+    // Explicit immediate feedback; the stage transition itself is
+    // asynchronous on the server.
+    state.otaCancelling = true;
+    if (btn) { btn.disabled = true; btn.textContent = t('ota_cancelling'); }
+    if (statusEl) statusEl.textContent = t('ota_cancelling');
+    if (state.otaProgress) renderOTAProgress(state.otaProgress, true);
+    try {
+      const out = await api('/api/ota/cancel', 'POST', {});
+      if (out && out.progress) renderOTAProgress(out.progress, true);
+    } catch (err) {
+      // Refused (409): already backing up/installing, or nothing is
+      // running. Say so plainly and show the authoritative snapshot.
+      state.otaCancelling = false;
+      if (err.data && err.data.progress) renderOTAProgress(err.data.progress, true);
+      if (statusEl) statusEl.textContent = t('ota_cancel_refused');
+      if (btn) btn.disabled = false;
+      return;
+    }
     await pollOTAProgressOnce();
-    if (btn) btn.disabled = false;
   }
 
   async function checkForUpdate() {
@@ -1073,6 +1212,7 @@
     if (btn) btn.disabled = true;
     const statusEl = $('otaStatusMsg');
     if (statusEl) statusEl.textContent = t('ota_checking');
+    showOTAProgressOptimistic('');
     startOTAProgressPolling();
     try {
       state.ota = await api('/api/ota/check', 'POST', {});
@@ -1080,7 +1220,9 @@
       state.ota = { status: 'error', error: err.message };
     } finally {
       stopOTAProgressPolling();
-      await pollOTAProgressOnce(); // idle -> progress card hides
+      state.otaBusy = false;
+      const prog = await pollOTAProgressFinal();
+      if (!prog || prog.stage === 'idle') renderOTAProgress(prog, true); // hide; a failed card stays visible
       if (btn) btn.disabled = false;
       renderOTA();
     }
@@ -1090,24 +1232,39 @@
     const res = state.ota;
     if (!res || res.status !== 'update' || !res.updatable) return;
     const ok = window.confirm(t('ota_confirm').replace('{v}', res.latest_version || ''));
-    if (!ok) return;
+    if (!ok) return; // declining the dialog changes nothing on screen
     const btn = $('btnApplyUpdate');
     const checkBtn = $('btnCheckUpdate');
     if (btn) btn.disabled = true;
     if (checkBtn) checkBtn.disabled = true;
     const statusEl = $('otaStatusMsg');
     if (statusEl) statusEl.textContent = t('ota_applying');
-    state.otaLastStage = null;
+    // Progress card first, synchronously, before the apply fetch.
+    showOTAProgressOptimistic(res.latest_version || '');
     startOTAProgressPolling();
     try {
       const out = await api('/api/ota/apply', 'POST', { confirmed: true });
       stopOTAProgressPolling();
-      if (out.progress) renderOTAProgress(out.progress); else await pollOTAProgressOnce();
+      state.otaBusy = false;
+      if (out.progress) renderOTAProgress(out.progress, true);
+      else await pollOTAProgressFinal();
       if (statusEl) statusEl.textContent = t('ota_apply_started');
       toast(out.message || t('ota_apply_started'));
     } catch (err) {
       stopOTAProgressPolling();
-      const prog = await pollOTAProgressOnce();
+      state.otaBusy = false;
+      const prog = (err.data && err.data.progress) ? err.data.progress : await pollOTAProgressFinal();
+      if (prog && prog.stage !== 'idle') {
+        renderOTAProgress(prog, true);
+      } else {
+        // No server snapshot (e.g. request never reached the run):
+        // still show an explicit failure card, never a vanished one.
+        renderOTAProgress({
+          stage: 'failed', version: res.latest_version || '', percent: 100,
+          downloaded: 0, total: 0, speed_bps: 0, eta_seconds: -1,
+          cancellable: false, error: err.message,
+        }, true);
+      }
       if (prog && prog.stage === 'cancelled') {
         if (statusEl) statusEl.textContent = t('ota_stage_cancelled');
       } else if (statusEl) {

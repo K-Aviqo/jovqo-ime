@@ -24,6 +24,12 @@ import (
 // blockDownload is set the package endpoint stalls after 1KB until the
 // client disconnects, so cancel can be exercised mid-download.
 func progressApp(t *testing.T, blockDownload bool) (http.Handler, string, chan struct{}) {
+	return progressAppInstall(t, blockDownload, "")
+}
+
+// progressAppInstall is progressApp with an explicit install dir
+// ("" = fresh temp dir containing a dummy old exe).
+func progressAppInstall(t *testing.T, blockDownload bool, installDir string) (http.Handler, string, chan struct{}) {
 	t.Helper()
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
@@ -82,9 +88,12 @@ func progressApp(t *testing.T, blockDownload bool) (http.Handler, string, chan s
 	if err != nil {
 		t.Fatal(err)
 	}
-	install := t.TempDir()
-	if err := os.WriteFile(filepath.Join(install, "JOVQO-IME.exe"), []byte("OLD-EXE"), 0o644); err != nil {
-		t.Fatal(err)
+	install := installDir
+	if install == "" {
+		install = t.TempDir()
+		if err := os.WriteFile(filepath.Join(install, "JOVQO-IME.exe"), []byte("OLD-EXE"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	app := &App{
 		CfgMgr:     cfgMgr,
@@ -150,8 +159,22 @@ func TestOTAProgressCancelMidDownload(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if rec := doReq(t, h, http.MethodPost, "/api/ota/cancel", map[string]interface{}{}); rec.Code != http.StatusOK {
+	rec := doReq(t, h, http.MethodPost, "/api/ota/cancel", map[string]interface{}{})
+	if rec.Code != http.StatusOK {
 		t.Fatalf("cancel HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+	// The cancel response itself must already show cancelling (the
+	// stage transition to cancelled is asynchronous), so the UI can
+	// disable the button and label it without waiting for a poll.
+	var cancelOut struct {
+		OK       bool         `json:"ok"`
+		Progress ota.Progress `json:"progress"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &cancelOut); err != nil {
+		t.Fatal(err)
+	}
+	if !cancelOut.OK || !cancelOut.Progress.Cancelling || cancelOut.Progress.Cancellable {
+		t.Fatalf("cancel response does not show cancelling: %+v", cancelOut.Progress)
 	}
 	select {
 	case code := <-applyDone:
@@ -166,5 +189,40 @@ func TestOTAProgressCancelMidDownload(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(filepath.Join(install, "JOVQO-IME.exe")); string(b) != "OLD-EXE" {
 		t.Fatalf("install touched by cancelled update: %q", b)
+	}
+}
+
+// A failed apply (here: install dir is a plain file, so staging the
+// replacement fails after a verified download) must end in an
+// explicit terminal failed snapshot, and the error response itself
+// must carry that snapshot — the UI must never be left polling a
+// frozen installing card or guessing from a bare error string.
+func TestOTAApplyFailureReportsTerminalProgress(t *testing.T) {
+	installFile := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(installFile, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h, _, _ := progressAppInstall(t, false, installFile)
+	rec := doReq(t, h, http.MethodPost, "/api/ota/apply", map[string]bool{"confirmed": true})
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("apply HTTP %d, want 500: %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		OK       bool         `json:"ok"`
+		Error    string       `json:"error"`
+		Progress ota.Progress `json:"progress"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.OK || out.Error == "" || out.Progress.Stage != ota.StageFailed || out.Progress.Cancellable {
+		t.Fatalf("failure response wrong: %+v", out)
+	}
+	if p := getProgress(t, h); p.Stage != ota.StageFailed || p.Seq < out.Progress.Seq {
+		t.Fatalf("tracker not terminal failed after apply error: %+v", p)
+	}
+	// Cancel after failure is refused and touches nothing.
+	if rec := doReq(t, h, http.MethodPost, "/api/ota/cancel", map[string]interface{}{}); rec.Code != http.StatusConflict {
+		t.Fatalf("cancel after failure HTTP %d, want 409", rec.Code)
 	}
 }

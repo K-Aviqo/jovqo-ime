@@ -132,8 +132,8 @@ def main():
 1 24 "jovqo.manifest"
 
 1 VERSIONINFO
-FILEVERSION     1,1,1,0
-PRODUCTVERSION  1,1,1,0
+FILEVERSION     1,1,4,0
+PRODUCTVERSION  1,1,4,0
 FILEOS          0x00040004
 FILETYPE        0x00000001
 BEGIN
@@ -143,12 +143,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName",      "JOVQO"
       VALUE "FileDescription",  "JOVQO Chinese IME Engine & TSF Studio ( Pine Green + Gold) - Author K"
-      VALUE "FileVersion",      "1.1.3.0"
+      VALUE "FileVersion",      "1.1.4.0"
       VALUE "InternalName",     "JOVQO-IME"
       VALUE "LegalCopyright",   "Copyright (C) 2026 JOVQO / Author K (GPL-3.0-or-later)"
       VALUE "OriginalFilename", "JOVQO-IME.exe"
       VALUE "ProductName",      "JOVQO Chinese IME (TSF)"
-      VALUE "ProductVersion",   "1.1.3.0"
+      VALUE "ProductVersion",   "1.1.4.0"
     END
   END
   BLOCK "VarFileInfo"

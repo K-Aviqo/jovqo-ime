@@ -11,7 +11,7 @@ const (
 	BrandName   = "JOVQO"
 	AppName     = "JOVQO 中文输入法"
 	AuthorName  = "JOVQO"
-	Version     = "1.1.3"
+	Version     = "1.1.4"
 	DefaultPort = 18620
 )
 
