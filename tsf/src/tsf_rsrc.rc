@@ -12,12 +12,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName",      "JOVQO"
       VALUE "FileDescription",  "JOVQO Chinese IME TSF Text Input Processor - Author K"
-      VALUE "FileVersion",      "1.1.2.0"
+      VALUE "FileVersion",      "1.1.3.0"
       VALUE "InternalName",     "JOVQO-TSF"
       VALUE "LegalCopyright",   "Copyright (C) 2026 JOVQO / Author K (GPL-3.0-or-later)"
       VALUE "OriginalFilename", "JOVQO-TSF.dll"
       VALUE "ProductName",      "JOVQO Chinese IME (TSF)"
-      VALUE "ProductVersion",   "1.1.2.0"
+      VALUE "ProductVersion",   "1.1.3.0"
     END
   END
   BLOCK "VarFileInfo"

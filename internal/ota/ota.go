@@ -2,10 +2,12 @@
 //
 // Flow (professional-product standard, user-confirmed, never silent):
 //
-//  1. CheckLatest queries the official GitHub Releases API
-//     (K-Aviqo/jovqo-ime) and reports update / latest / no_release / error.
-//     It only runs when the user clicks "检查更新" — nothing checks in the
-//     background, so the zero-telemetry promise is unchanged.
+//  1. CheckLatest reads the official GitHub repository's latest-release
+//     page redirect (K-Aviqo/jovqo-ime, no GitHub API — the unauthenticated
+//     API rate limit returns 403 for many users) and reports
+//     update / latest / no_release / error. It only runs when the user
+//     clicks "检查更新" — nothing checks in the background, so the
+//     zero-telemetry promise is unchanged.
 //  2. The UI shows the new version and release notes; the user must
 //     explicitly confirm before anything is downloaded or replaced.
 //  3. DownloadVerified downloads the package AND its same-name
@@ -14,14 +16,15 @@
 //     .sha256 asset is refused outright.
 //
 // Source fallback (for users in mainland China without a VPN, where
-// direct GitHub is slow and the unauthenticated API rate limit easily
-// returns 403): every GitHub URL (github.com / api.github.com only) is
-// tried direct first with a short timeout, then through the public
-// mirror prefixes in DefaultMirrorPrefixes, in order. The .sha256 file
-// uses the same chain, and when the Releases API reports an asset
-// digest ("sha256:<hex>") the downloaded file AND the .sha256 content
-// must both match it — mirrors are untrusted transport, verification
-// is never relaxed for them.
+// direct GitHub can be slow): the check first tries the direct
+// github.com releases/latest redirect (mirrors cannot proxy that page
+// redirect, so it is never mirrored); if that fails it reads the
+// releases.atom feed through the public mirror prefixes in
+// DefaultMirrorPrefixes, in order, then the direct atom feed. The
+// package and its .sha256 file keep the direct -> mirror chain
+// (github.com URLs only). There is no API asset digest on this path,
+// so the same-name .sha256 file is the mandatory checksum — mirrors
+// are untrusted transport, verification is never relaxed for them.
 //  4. Apply backs up the current files as "<name>.bak-ota-<timestamp>"
 //     and replaces them. On Windows the running exe and the TSF DLLs
 //     (loaded into other apps) cannot be overwritten in place, so Apply
@@ -43,8 +46,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
@@ -64,19 +69,29 @@ import (
 // StatusNoRelease instead of inventing a version.
 const Repo = "K-Aviqo/jovqo-ime"
 
-// DefaultAPIURL is the GitHub "latest release" endpoint for Repo.
-const DefaultAPIURL = "https://api.github.com/repos/" + Repo + "/releases/latest"
+// DefaultLatestURL is the github.com "latest release" page for Repo.
+// A GET answers 302 with Location .../releases/tag/vX.Y.Z, which is
+// how the check learns the newest tag without the GitHub API (whose
+// unauthenticated rate limit returns 403). Mirrors cannot proxy this
+// page redirect, so it is only ever fetched direct.
+const DefaultLatestURL = "https://github.com/" + Repo + "/releases/latest"
+
+// DefaultAtomURL is the github.com releases Atom feed for Repo, the
+// fallback metadata source (mirror prefixes first, then direct). Its
+// first entry carries the newest tag, title, notes and updated time.
+const DefaultAtomURL = "https://github.com/" + Repo + "/releases.atom"
 
 // DefaultMirrorPrefixes are public GitHub mirror prefixes tried, in
-// order, when a direct github.com / api.github.com request fails
-// (network error, timeout, HTTP 403/429/5xx). A mirror URL is the
-// prefix prepended to the full original URL, e.g.
-// "https://gh-proxy.com/https://api.github.com/repos/...". The first
-// two were verified reachable for both the API and release assets;
-// ghfast.top is kept as a last resort commonly used in mainland China.
-// Mirrors only ever carry the same URLs; SHA-256 verification (against
-// the .sha256 asset and, when present, the API asset digest) is
-// identical whichever source served the bytes.
+// order, when a direct github.com request fails (network error,
+// timeout, HTTP 403/429/5xx). A mirror URL is the prefix prepended to
+// the full original URL, e.g.
+// "https://gh-proxy.com/https://github.com/K-Aviqo/jovqo-ime/releases.atom".
+// They carry the releases.atom feed and the release assets (package +
+// .sha256), never the releases/latest page (its redirect does not
+// survive mirroring). ghfast.top is kept as a last resort commonly
+// used in mainland China. Mirrors only ever carry the same URLs;
+// SHA-256 verification against the .sha256 asset is identical
+// whichever source served the bytes.
 var DefaultMirrorPrefixes = []string{
 	"https://gh-proxy.com/",
 	"https://gh-proxy.org/",
@@ -100,7 +115,7 @@ const (
 	StatusUpdate    Status = "update"     // a newer release exists
 	StatusLatest    Status = "latest"     // already on the newest release
 	StatusNoRelease Status = "no_release" // repository has no published release (GitHub 404)
-	StatusError     Status = "error"      // network / API / parse failure
+	StatusError     Status = "error"      // network / HTTP / parse failure
 )
 
 // Sentinel errors so callers (and tests) can distinguish refusal reasons.
@@ -131,13 +146,16 @@ type Result struct {
 	AssetName      string `json:"asset_name,omitempty"`
 	DownloadURL    string `json:"download_url,omitempty"`
 	SHA256URL      string `json:"sha256_url,omitempty"`
-	// ExpectedSHA256 is the package asset's digest from the Releases
-	// API ("sha256:<hex>" parsed to bare lowercase hex), when GitHub
-	// reported one. DownloadVerified requires both the .sha256 file
-	// content and the downloaded package to match it.
+	// ExpectedSHA256 is an optional expected package digest (bare
+	// lowercase hex). The redirect/atom check path has no digest and
+	// leaves it empty, relying on the mandatory .sha256 asset; only
+	// the legacy JSON test-injection path can fill it. When set,
+	// DownloadVerified requires both the .sha256 file content and
+	// the downloaded package to match it.
 	ExpectedSHA256 string `json:"expected_sha256,omitempty"`
 	// Source names the route that served the release metadata:
-	// "direct" or a mirror host such as "gh-proxy.com". Empty when no
+	// "direct" (releases/latest redirect), a mirror host such as
+	// "gh-proxy.com" (atom feed), or "direct-atom". Empty when no
 	// source succeeded.
 	Source      string `json:"source,omitempty"`
 	PublishedAt string `json:"published_at,omitempty"`
@@ -145,15 +163,24 @@ type Result struct {
 	Error       string `json:"error,omitempty"`
 }
 
-// Client queries a releases endpoint. The zero value is usable and
-// targets DefaultAPIURL; tests point APIURL at a local dummy server.
+// Client checks for the latest release. The zero value is usable
+// and targets DefaultLatestURL / DefaultAtomURL.
 type Client struct {
-	APIURL    string
+	// APIURL is a legacy test-injection hook only: when set to a
+	// non-default URL, CheckLatestContext speaks the old JSON
+	// release-metadata shape to that URL (local dummy servers in
+	// tests). Production code leaves it empty and never touches the
+	// GitHub API.
+	APIURL string
+	// LatestURL / AtomURL override DefaultLatestURL / DefaultAtomURL
+	// (tests point them at local dummy servers).
+	LatestURL string
+	AtomURL   string
 	HTTP      *http.Client
 	UserAgent string
 	// MirrorPrefixes overrides DefaultMirrorPrefixes when non-nil
 	// (an empty slice disables mirror fallback entirely). Prefixes
-	// are only ever prepended to github.com / api.github.com URLs.
+	// are only ever prepended to github.com URLs.
 	MirrorPrefixes []string
 	// DirectTimeout / MirrorTimeout bound one check or checksum
 	// attempt per source; zero means the defaults (8s / 15s).
@@ -166,11 +193,28 @@ type Client struct {
 	mirrorAllURLs bool
 }
 
-func (c *Client) apiURL() string {
-	if c != nil && c.APIURL != "" {
-		return c.APIURL
+// legacyJSONURL returns the injected JSON metadata URL, if any. An
+// APIURL equal to the default latest-page URL is not an injection and
+// takes the normal redirect/atom path.
+func (c *Client) legacyJSONURL() (string, bool) {
+	if c != nil && c.APIURL != "" && c.APIURL != DefaultLatestURL {
+		return c.APIURL, true
 	}
-	return DefaultAPIURL
+	return "", false
+}
+
+func (c *Client) latestURL() string {
+	if c != nil && c.LatestURL != "" {
+		return c.LatestURL
+	}
+	return DefaultLatestURL
+}
+
+func (c *Client) atomURL() string {
+	if c != nil && c.AtomURL != "" {
+		return c.AtomURL
+	}
+	return DefaultAtomURL
 }
 
 func (c *Client) httpClient() *http.Client {
@@ -202,18 +246,14 @@ func (c *Client) mirrorPrefixes() []string {
 	return DefaultMirrorPrefixes
 }
 
-// isGitHubURL reports whether raw is an HTTPS github.com or
-// api.github.com URL — the only URLs mirror prefixes may be added to.
+// isGitHubURL reports whether raw is an HTTPS github.com URL — the
+// only URLs mirror prefixes may be added to.
 func isGitHubURL(raw string) bool {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" {
 		return false
 	}
-	switch strings.ToLower(u.Hostname()) {
-	case "github.com", "api.github.com":
-		return true
-	}
-	return false
+	return strings.ToLower(u.Hostname()) == "github.com"
 }
 
 // sourceCandidates expands raw into the ordered fallback chain:
@@ -276,7 +316,7 @@ type ghAsset struct {
 	Digest string `json:"digest,omitempty"`
 }
 
-// parseAssetDigest converts an API asset digest to bare lowercase hex.
+// parseAssetDigest converts a legacy-JSON asset digest to bare lowercase hex.
 // An absent digest yields ""; a present but malformed or non-SHA-256
 // digest is an error — never silently ignored, since ignoring it
 // would relax verification exactly when something looks off.
@@ -315,10 +355,13 @@ type ghRelease struct {
 	Assets      []ghAsset `json:"assets"`
 }
 
-// CheckLatestContext performs the check against this client's
-// endpoint, falling back direct -> mirrors on network error, timeout
-// or HTTP 403/429/5xx (and confirming 404 across every source before
-// reporting no_release). The route that answered is in Result.Source.
+// CheckLatestContext performs the check, in order: (a) the direct
+// github.com releases/latest redirect, (b) the releases.atom feed
+// through each mirror prefix, (c) the direct atom feed. Every source
+// failing yields StatusError with a per-source summary; every source
+// answering 404 yields StatusNoRelease. The route that answered is
+// in Result.Source. (A non-default APIURL switches to the legacy JSON
+// shape for local dummy tests only — see Client.APIURL.)
 func (c *Client) CheckLatestContext(ctx context.Context, currentVersion string) Result {
 	res := Result{CurrentVersion: strings.TrimSpace(currentVersion)}
 	if _, err := parseVersion(res.CurrentVersion); err != nil {
@@ -326,7 +369,286 @@ func (c *Client) CheckLatestContext(ctx context.Context, currentVersion string) 
 		res.Error = fmt.Sprintf("invalid current version %q", currentVersion)
 		return res
 	}
-	api := c.apiURL()
+	if legacy, ok := c.legacyJSONURL(); ok {
+		return c.checkLatestLegacyJSON(ctx, res, legacy)
+	}
+	return c.checkLatestWeb(ctx, res)
+}
+
+// releaseMeta is the tag/notes metadata one check source reported.
+type releaseMeta struct {
+	tag         string
+	title       string
+	notes       string
+	publishedAt string
+}
+
+// checkAttempt is one metadata source in the check chain.
+type checkAttempt struct {
+	name   string // "direct", a mirror host, or "direct-atom"
+	url    string
+	mirror bool
+	atom   bool // false = releases/latest redirect, true = atom feed
+}
+
+// checkAttempts builds the ordered chain: direct latest redirect,
+// then mirrored atom feeds, then the direct atom feed. Mirror
+// prefixes follow the github.com-only rule (sourceCandidates), so a
+// non-GitHub AtomURL override stays direct-only unless mirrorAllURLs.
+func (c *Client) checkAttempts() []checkAttempt {
+	attempts := []checkAttempt{{name: "direct", url: c.latestURL()}}
+	for _, cand := range c.sourceCandidates(c.atomURL()) {
+		if cand.mirror {
+			attempts = append(attempts, checkAttempt{
+				name: cand.name, url: cand.url, mirror: true, atom: true,
+			})
+		}
+	}
+	attempts = append(attempts, checkAttempt{name: "direct-atom", url: c.atomURL(), atom: true})
+	return attempts
+}
+
+func (c *Client) checkLatestWeb(ctx context.Context, res Result) Result {
+	attempts := c.checkAttempts()
+	var failures []string
+	all404 := len(attempts) > 0
+	for _, att := range attempts {
+		if ctx.Err() != nil {
+			break
+		}
+		var meta releaseMeta
+		var code int
+		var err error
+		if att.atom {
+			meta, code, err = c.fetchAtom(ctx, att)
+		} else {
+			meta, code, err = c.fetchLatestRedirect(ctx, att)
+		}
+		if err == nil {
+			latest := strings.TrimPrefix(strings.TrimSpace(meta.tag), "v")
+			latest = strings.TrimPrefix(latest, "V")
+			if _, verr := parseVersion(latest); verr != nil {
+				// Garbage metadata from one source (e.g. a mirror
+				// error page): try the next source.
+				all404 = false
+				failures = append(failures, fmt.Sprintf("%s: invalid release tag %q", att.name, meta.tag))
+				continue
+			}
+			res.Source = att.name
+			res.LatestVersion = latest
+			res.Notes = truncateRunes(strings.TrimSpace(meta.notes), maxNotesRunes)
+			if res.Notes == "" {
+				// The redirect path carries no notes; the atom
+				// title is the fallback when content is empty.
+				res.Notes = truncateRunes(strings.TrimSpace(meta.title), maxNotesRunes)
+			}
+			res.PublishedAt = meta.publishedAt
+			if !IsNewer(latest, res.CurrentVersion) {
+				res.Status = StatusLatest
+				return res
+			}
+			// CI asset names are fixed (release.yml):
+			// jovqo-ime-windows-v{version}.zip plus its same-name
+			// .sha256, under the canonical download path. No API
+			// digest exists on this path; the .sha256 asset is the
+			// mandatory checksum DownloadVerified enforces.
+			res.Status = StatusUpdate
+			res.AssetName = "jovqo-ime-windows-v" + latest + ".zip"
+			res.DownloadURL = "https://github.com/" + Repo +
+				"/releases/download/v" + latest + "/" + res.AssetName
+			res.SHA256URL = res.DownloadURL + ".sha256"
+			res.ExpectedSHA256 = ""
+			if err := validateURL(res.DownloadURL); err != nil {
+				res.Error = err.Error()
+				return res
+			}
+			if err := validateURL(res.SHA256URL); err != nil {
+				res.Error = err.Error()
+				return res
+			}
+			res.Updatable = true
+			return res
+		}
+		if code != http.StatusNotFound {
+			all404 = false
+		}
+		failures = append(failures, att.name+": "+err.Error())
+	}
+	if ctx.Err() != nil {
+		res.Status = StatusError
+		res.Error = "检查更新已取消：" + ctx.Err().Error()
+		return res
+	}
+	if all404 && len(failures) == len(attempts) {
+		// Every source agreed there is no release (404, or an atom
+		// feed with no entries). Report no_release honestly; never
+		// invent a version. A mix of 404 and other failures is an
+		// error, because absence could not be confirmed.
+		res.Status = StatusNoRelease
+		res.Error = "仓库尚无正式发布（所有来源均返回 404），暂无可更新版本"
+		return res
+	}
+	res.Status = StatusError
+	res.Error = "检查更新失败（直连与镜像均未成功）：" + strings.Join(failures, "; ")
+	return res
+}
+
+var releaseTagRe = regexp.MustCompile(`/releases/tag/([^/?#]+)`)
+
+// tagFromReleaseURL extracts the tag from a .../releases/tag/vX.Y.Z
+// URL (absolute, relative, or mirror-prefixed — only the path is
+// examined).
+func tagFromReleaseURL(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid release URL %q", raw)
+	}
+	m := releaseTagRe.FindStringSubmatch(u.Path)
+	if m == nil {
+		return "", fmt.Errorf("no release tag in URL %q", raw)
+	}
+	tag, err := url.PathUnescape(m[1])
+	if err != nil || strings.TrimSpace(tag) == "" {
+		return "", fmt.Errorf("invalid release tag in URL %q", raw)
+	}
+	return strings.TrimSpace(tag), nil
+}
+
+// fetchLatestRedirect performs one direct releases/latest attempt
+// without following the redirect: GitHub answers 302 with
+// Location .../releases/tag/vX.Y.Z (404 when nothing is published).
+func (c *Client) fetchLatestRedirect(ctx context.Context, att checkAttempt) (releaseMeta, int, error) {
+	var meta releaseMeta
+	if err := validateURL(att.url); err != nil {
+		return meta, 0, err
+	}
+	attemptCtx, cancel := context.WithTimeout(ctx, c.attemptTimeout(att.mirror))
+	defer cancel()
+	req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, att.url, nil)
+	if err != nil {
+		return meta, 0, err
+	}
+	req.Header.Set("User-Agent", c.userAgent())
+	req.Header.Set("Accept", "text/html")
+	hc := *c.httpClient()
+	hc.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return meta, 0, fmt.Errorf("network error: %w", err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	switch resp.StatusCode {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
+		http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		loc := resp.Header.Get("Location")
+		if loc == "" {
+			return meta, resp.StatusCode, fmt.Errorf("HTTP %d without Location", resp.StatusCode)
+		}
+		tag, terr := tagFromReleaseURL(loc)
+		if terr != nil {
+			return meta, resp.StatusCode, terr
+		}
+		meta.tag = tag
+		return meta, resp.StatusCode, nil
+	default:
+		return meta, resp.StatusCode, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+}
+
+type atomFeed struct {
+	Entries []atomEntry `xml:"entry"`
+}
+
+type atomEntry struct {
+	Title   string     `xml:"title"`
+	Updated string     `xml:"updated"`
+	Content string     `xml:"content"`
+	Links   []atomLink `xml:"link"`
+}
+
+type atomLink struct {
+	Href string `xml:"href,attr"`
+	Rel  string `xml:"rel,attr"`
+}
+
+var (
+	htmlBreakRe = regexp.MustCompile(`(?i)<br\s*/?>|</(p|li|h[1-6]|div|tr)>`)
+	htmlTagRe   = regexp.MustCompile(`<[^>]+>`)
+	blankLineRe = regexp.MustCompile(`\n{3,}`)
+)
+
+// stripHTMLNotes turns atom content HTML into plain-text notes.
+func stripHTMLNotes(s string) string {
+	s = htmlBreakRe.ReplaceAllString(s, "\n")
+	s = htmlTagRe.ReplaceAllString(s, "")
+	s = html.UnescapeString(s)
+	var lines []string
+	for _, line := range strings.Split(s, "\n") {
+		lines = append(lines, strings.TrimSpace(line))
+	}
+	return strings.TrimSpace(blankLineRe.ReplaceAllString(strings.Join(lines, "\n"), "\n\n"))
+}
+
+// fetchAtom performs one releases.atom attempt and parses the first
+// (newest) entry. A valid feed with no entries counts as 404 for the
+// all-sources no_release decision.
+func (c *Client) fetchAtom(ctx context.Context, att checkAttempt) (releaseMeta, int, error) {
+	var meta releaseMeta
+	if err := validateURL(att.url); err != nil {
+		return meta, 0, err
+	}
+	attemptCtx, cancel := context.WithTimeout(ctx, c.attemptTimeout(att.mirror))
+	defer cancel()
+	req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, att.url, nil)
+	if err != nil {
+		return meta, 0, err
+	}
+	req.Header.Set("User-Agent", c.userAgent())
+	req.Header.Set("Accept", "application/atom+xml")
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return meta, 0, fmt.Errorf("network error: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		return meta, resp.StatusCode, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	var feed atomFeed
+	if err := xml.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&feed); err != nil {
+		return meta, resp.StatusCode, fmt.Errorf("invalid atom feed: %w", err)
+	}
+	if len(feed.Entries) == 0 {
+		return meta, http.StatusNotFound, fmt.Errorf("atom feed has no release entries")
+	}
+	entry := feed.Entries[0]
+	for _, link := range entry.Links {
+		if link.Href == "" {
+			continue
+		}
+		if tag, terr := tagFromReleaseURL(link.Href); terr == nil {
+			meta.tag = tag
+			break
+		}
+	}
+	if meta.tag == "" {
+		return meta, resp.StatusCode, fmt.Errorf("atom entry has no release tag link")
+	}
+	meta.title = strings.TrimSpace(entry.Title)
+	meta.notes = stripHTMLNotes(entry.Content)
+	meta.publishedAt = strings.TrimSpace(entry.Updated)
+	return meta, resp.StatusCode, nil
+}
+
+// checkLatestLegacyJSON is the pre-redirect check shape, kept only
+// for the APIURL test injection (local dummy servers): JSON release
+// metadata, falling back direct -> mirrors on network error, timeout
+// or HTTP 403/429/5xx (and confirming 404 across every source before
+// reporting no_release). Production never takes this path.
+func (c *Client) checkLatestLegacyJSON(ctx context.Context, res Result, api string) Result {
 	if err := validateURL(api); err != nil {
 		res.Status = StatusError
 		res.Error = err.Error()
@@ -445,7 +767,7 @@ func (c *Client) CheckLatestContext(ctx context.Context, currentVersion string) 
 	return res
 }
 
-// fetchRelease performs one check attempt against one source with a
+// fetchRelease performs one legacy-JSON check attempt against one source with a
 // per-source timeout. It returns the HTTP status code (0 for network
 // errors) alongside any error so the caller can decide on fallback.
 func (c *Client) fetchRelease(ctx context.Context, cand sourceCandidate) (ghRelease, int, error) {
@@ -460,7 +782,7 @@ func (c *Client) fetchRelease(ctx context.Context, cand sourceCandidate) (ghRele
 		return rel, 0, err
 	}
 	req.Header.Set("User-Agent", c.userAgent())
-	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("Accept", "application/json")
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
 		return rel, 0, fmt.Errorf("network error: %w", err)
@@ -575,7 +897,7 @@ func (c *Client) downloadVerified(ctx context.Context, info Result, destDir stri
 		return "", 0, 0, err
 	}
 	// The .sha256 file travels the same direct -> mirror chain. With
-	// an API digest, only a .sha256 whose content equals the digest
+	// an expected digest, only a .sha256 whose content equals it
 	// is accepted; without one, the first valid .sha256 (direct
 	// preferred) is the expected hash. Either way a package is only
 	// accepted when its own hash equals that expected value.
@@ -694,8 +1016,9 @@ func (c *Client) downloadAttempt(ctx context.Context, cand sourceCandidate, part
 var hexHashRe = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 
 // fetchExpectedHash reads the "<hex>  <filename>" checksum file via
-// the same direct -> mirror chain as the package. When digest (the
-// API asset digest) is known, a source whose .sha256 content differs
+// the same direct -> mirror chain as the package. When digest (an
+// expected hash from legacy metadata) is known, a source whose
+// .sha256 content differs
 // from it is rejected and the next source is tried; if no source
 // agrees with the digest the update is refused. Without a digest the
 // first valid .sha256 wins. No valid checksum from any source means

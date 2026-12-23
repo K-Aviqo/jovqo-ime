@@ -17,13 +17,13 @@ import (
 	"time"
 )
 
-// dummyRelease serves a fake GitHub Releases API + asset downloads on
+// dummyRelease serves fake legacy-JSON release metadata + asset downloads on
 // loopback, mirroring the real response shape.
 type dummyRelease struct {
 	tag       string
 	pkg       []byte
 	shaBody   string // "" = do not publish a .sha256 asset
-	status    int    // API status override (0 = 200)
+	status    int    // metadata status override (0 = 200)
 	assetName string
 }
 
