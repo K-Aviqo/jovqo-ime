@@ -81,6 +81,7 @@ type Engine struct {
 	cloudIndex   map[string]map[string][]wordEntry // packID -> pyCode -> entries
 
 	cloudQuerier CloudQuerier
+	hotwords     []data.DictEntry
 
 	// Quote pairing state
 	doubleQuoteOpen bool
@@ -122,10 +123,14 @@ func (e *Engine) SetCloudQuerier(cq CloudQuerier) {
 
 // AddPinyinEntries merges downloaded hotword entries into indices (user dict untouched).
 func (e *Engine) AddPinyinEntries(entries []data.DictEntry) int {
-	e.mu.Lock(); defer e.mu.Unlock()
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	added := 0
 	for _, it := range entries {
-		if it.Word == "" || it.Code == "" { continue }
+		if it.Word == "" || it.Code == "" {
+			continue
+		}
+		e.hotwords = append(e.hotwords, it)
 		we := wordEntry{word: it.Word, code: it.Code, weight: it.Weight, source: "hotword"}
 		e.pyExact[it.Code] = append(e.pyExact[it.Code], we)
 		if inits := extractInitials(it.Code); len(inits) >= 2 && len(inits) <= 6 && len(e.pyInitials[inits]) < 24 {
@@ -133,8 +138,66 @@ func (e *Engine) AddPinyinEntries(entries []data.DictEntry) int {
 		}
 		added++
 	}
-	if added > 0 { sortEntryMap(e.pyExact) }
+	if added > 0 {
+		sortEntryMap(e.pyExact)
+		sortEntryMap(e.pyInitials)
+	}
 	return added
+}
+
+// ReplaceHotwords atomically replaces the active hotword layer and rebuilds
+// pinyin indices from the immutable built-in dataset plus entries (nil clears
+// all hotwords back to the pure built-in dictionary). User-learned frequencies
+// and custom words in user_dict.json are never modified.
+func (e *Engine) ReplaceHotwords(entries []data.DictEntry) int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	clean := make([]data.DictEntry, 0, len(entries))
+	for _, it := range entries {
+		if it.Word == "" || it.Code == "" {
+			continue
+		}
+		clean = append(clean, it)
+	}
+	e.hotwords = clean
+	e.rebuildPinyinIndicesLocked()
+	return len(clean)
+}
+
+// ActiveHotwordCount returns the number of currently active hotword entries.
+func (e *Engine) ActiveHotwordCount() int {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return len(e.hotwords)
+}
+
+func (e *Engine) rebuildPinyinIndicesLocked() {
+	e.pyExact = make(map[string][]wordEntry, len(e.ds.PinyinEntries)+len(e.hotwords))
+	e.pyInitials = make(map[string][]wordEntry, 22000)
+	e.pySingle = make(map[string][]wordEntry, 500)
+
+	for _, it := range e.ds.PinyinEntries {
+		we := wordEntry{word: it.Word, code: it.Code, weight: it.Weight, source: "pinyin"}
+		e.pyExact[it.Code] = append(e.pyExact[it.Code], we)
+		if utf8.RuneCountInString(it.Word) == 1 && !strings.Contains(it.Code, " ") {
+			e.pySingle[it.Code] = append(e.pySingle[it.Code], we)
+		} else if strings.Contains(it.Code, " ") {
+			inits := extractInitials(it.Code)
+			if len(inits) >= 2 && len(inits) <= 6 && len(e.pyInitials[inits]) < 24 {
+				e.pyInitials[inits] = append(e.pyInitials[inits], we)
+			}
+		}
+	}
+	for _, it := range e.hotwords {
+		we := wordEntry{word: it.Word, code: it.Code, weight: it.Weight, source: "hotword"}
+		e.pyExact[it.Code] = append(e.pyExact[it.Code], we)
+		if inits := extractInitials(it.Code); len(inits) >= 2 && len(inits) <= 6 && len(e.pyInitials[inits]) < 24 {
+			e.pyInitials[inits] = append(e.pyInitials[inits], we)
+		}
+	}
+	sortEntryMap(e.pyExact)
+	sortEntryMap(e.pySingle)
+	sortEntryMap(e.pyInitials)
 }
 
 // Dataset returns the underlying embedded dataset (for handwriting/emoji/cloud modules).
@@ -155,23 +218,7 @@ func (e *Engine) buildIndices() {
 	}
 
 	// 2. Pinyin exact, single, and initial-abbreviation indices
-	for _, it := range e.ds.PinyinEntries {
-		we := wordEntry{word: it.Word, code: it.Code, weight: it.Weight, source: "pinyin"}
-		e.pyExact[it.Code] = append(e.pyExact[it.Code], we)
-		if utf8.RuneCountInString(it.Word) == 1 && !strings.Contains(it.Code, " ") {
-			e.pySingle[it.Code] = append(e.pySingle[it.Code], we)
-		} else if strings.Contains(it.Code, " ") {
-			inits := extractInitials(it.Code)
-			if len(inits) >= 2 && len(inits) <= 6 {
-				if len(e.pyInitials[inits]) < 24 {
-					e.pyInitials[inits] = append(e.pyInitials[inits], we)
-				}
-			}
-		}
-	}
-	sortEntryMap(e.pyExact)
-	sortEntryMap(e.pySingle)
-	sortEntryMap(e.pyInitials)
+	e.rebuildPinyinIndicesLocked()
 
 	// 3. Wubi 86 & 98
 	w86Set := make(map[string]bool, 38000)
@@ -370,7 +417,7 @@ func (e *Engine) Query(raw string, cfg config.Config) QueryResult {
 		}
 	}
 
-	// 5. Emoji trigger from top Chinese candidates or direct keyword
+	// 5. Emoji trigger from top Chinese candidates or direct keyword (with compatibility fallback)
 	if cfg.EmojiTrigger {
 		emojiCount := 0
 		if ems, ok := e.ds.EmojiByWord[lower]; ok {
@@ -378,8 +425,9 @@ func (e *Engine) Query(raw string, cfg config.Config) QueryResult {
 				if emojiCount >= 2 {
 					break
 				}
+				resolved := data.ResolveEmoji(em, cfg.EmojiFallbackMode)
 				addCand(Candidate{
-					Text:   em,
+					Text:   resolved.Output,
 					Hint:   lower,
 					Source: "emoji",
 					Badge:  "表情",
@@ -395,8 +443,9 @@ func (e *Engine) Query(raw string, cfg config.Config) QueryResult {
 		for i := 0; i < limitCheck && emojiCount < 2; i++ {
 			w := cands[i].Text
 			if ems, ok := e.ds.EmojiByWord[w]; ok && len(ems) > 0 {
+				resolved := data.ResolveEmoji(ems[0], cfg.EmojiFallbackMode)
 				addCand(Candidate{
-					Text:   ems[0],
+					Text:   resolved.Output,
 					Hint:   w,
 					Source: "emoji",
 					Badge:  "表情",
@@ -928,7 +977,7 @@ func (e *Engine) queryWubi(lower string, table map[string][]wordEntry, keys []st
 	}
 
 	// Wildcard 'z' reverse lookup: z + pinyin shows Chinese characters with their Wubi code hint!
-	if strings.HasPrefix(lower, "z") && len(lower) > 1 && !strings.Contains(lower[1:], "z") {
+	if strings.HasPrefix(lower, "z") && len(lower) > 1 && (len(lower) > 4 || !strings.Contains(lower[1:], "z")) {
 		pyPart := lower[1:]
 		pyCands, disp, _ := e.queryPinyinCore(pyPart, cfg, false)
 		for i, c := range pyCands {
@@ -1377,6 +1426,7 @@ func (e *Engine) Stats() map[string]interface{} {
 		"cloud_packs":      len(e.ds.CloudPacks),
 		"user_learned":     len(e.userDict.WordFreq),
 		"user_custom":      len(e.userDict.CustomWords),
+		"hotword_entries":  len(e.hotwords),
 	}
 }
 

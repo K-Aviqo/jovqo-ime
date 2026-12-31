@@ -23,6 +23,7 @@ import (
 type App struct {
 	CfgMgr      *config.Manager
 	Engine      *engine.Engine
+	DictMgr     *modules.DictManager
 	Handwriting *modules.HandwritingRecognizer
 	Clipboard   *modules.ClipboardManager
 	Cloud       *modules.CloudLexicon
@@ -42,6 +43,16 @@ type App struct {
 	otaMu         sync.Mutex
 	otaTracker    *ota.Tracker
 	otaTrackerMu  sync.Mutex
+	dictMu        sync.Mutex
+}
+
+func (a *App) dictManager() *modules.DictManager {
+	a.dictMu.Lock()
+	defer a.dictMu.Unlock()
+	if a.DictMgr == nil {
+		a.DictMgr = modules.NewDictManager(a.Engine, a.CfgMgr.DataDir())
+	}
+	return a.DictMgr
 }
 
 // otaProgress returns the shared OTA progress tracker, creating it on
@@ -72,6 +83,7 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("/api/handwriting/recognize", a.handleHandwriting)
 	mux.HandleFunc("/api/emoji/categories", a.handleEmojiCategories)
 	mux.HandleFunc("/api/emoji/search", a.handleEmojiSearch)
+	mux.HandleFunc("/api/emoji/fallback", a.handleEmojiFallback)
 	mux.HandleFunc("/api/emoji/use", a.handleEmojiUse)
 	mux.HandleFunc("/api/clipboard", a.handleClipboardList)
 	mux.HandleFunc("/api/clipboard/record", a.handleClipboardRecord)
@@ -84,6 +96,8 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("/api/voice/win_dictation", a.handleWinDictation)
 	mux.HandleFunc("/api/dict/import_text", a.handleDictImportText)
 	mux.HandleFunc("/api/dict/clear_history", a.handleDictClearHistory)
+	mux.HandleFunc("/api/dict/snapshots", a.handleDictSnapshots)
+	mux.HandleFunc("/api/dict/rollback", a.handleDictRollback)
 	mux.HandleFunc("/api/sync/export", a.handleSyncExport)
 	mux.HandleFunc("/api/sync/import", a.handleSyncImport)
 	mux.HandleFunc("/api/sync/folder", a.handleSyncFolder)
@@ -351,15 +365,30 @@ func (a *App) handleHandwriting(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleEmojiCategories(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, a.Emoji.Categories())
+	mode := r.URL.Query().Get("mode")
+	if mode == "" {
+		mode = a.CfgMgr.Get().EmojiFallbackMode
+	}
+	writeJSON(w, http.StatusOK, a.Emoji.CategoriesForMode(mode))
 }
 
 func (a *App) handleEmojiSearch(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query().Get("q")
-	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"query": q,
-		"items": a.Emoji.Search(q),
-	})
+	mode := r.URL.Query().Get("mode")
+	if mode == "" {
+		mode = a.CfgMgr.Get().EmojiFallbackMode
+	}
+	res := a.Emoji.SearchWithFallback(q, mode)
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (a *App) handleEmojiFallback(w http.ResponseWriter, r *http.Request) {
+	em := r.URL.Query().Get("emoji")
+	mode := r.URL.Query().Get("mode")
+	if mode == "" {
+		mode = a.CfgMgr.Get().EmojiFallbackMode
+	}
+	writeJSON(w, http.StatusOK, a.Emoji.Resolve(em, mode))
 }
 
 func (a *App) handleEmojiUse(w http.ResponseWriter, r *http.Request) {
@@ -541,6 +570,59 @@ func (a *App) handleDictClearHistory(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"ok":    true,
 		"stats": a.Engine.Stats(),
+	})
+}
+
+func (a *App) handleDictSnapshots(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "GET required")
+		return
+	}
+	activeID, snaps := a.dictManager().ListSnapshots()
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"active_id": activeID,
+		"snapshots": snaps,
+		"stats":     a.Engine.Stats(),
+	})
+}
+
+func (a *App) handleDictRollback(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		SnapshotID string `json:"snapshot_id"`
+		ToBuiltin  bool   `json:"to_builtin"`
+	}
+	_ = decodeJSON(r, &req)
+	dm := a.dictManager()
+	if req.ToBuiltin {
+		if err := dm.RollbackToBuiltin(); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		activeID, snaps := dm.ListSnapshots()
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"ok":        true,
+			"active_id": activeID,
+			"snapshots": snaps,
+			"stats":     a.Engine.Stats(),
+		})
+		return
+	}
+	snap, err := dm.Rollback(req.SnapshotID)
+	if err != nil {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
+	activeID, snaps := dm.ListSnapshots()
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":        true,
+		"restored":  snap,
+		"active_id": activeID,
+		"snapshots": snaps,
+		"stats":     a.Engine.Stats(),
 	})
 }
 

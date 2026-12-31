@@ -7,9 +7,16 @@
 #include <cstdio>
 #include <cstring>
 
+#ifndef WM_DPICHANGED
+#define WM_DPICHANGED 0x02E0
+#endif
+
 namespace {
 
 const WCHAR kCandWndClass[] = L"JOVQO_TSF_CANDIDATE_WND";
+
+using GetDpiForMonitorFn = HRESULT(WINAPI *)(HMONITOR, int, UINT *, UINT *);
+using GetDpiForWindowFn = UINT(WINAPI *)(HWND);
 
 inline BYTE ClampByte(double v) {
     if (v <= 0.0) return 0;
@@ -37,12 +44,14 @@ inline void BlendPixel(BYTE *px, int stride, int x, int y, BYTE sr, BYTE sg, BYT
     px[idx + 3] = ClampByte(outA * 255.0);
 }
 
-void PaintLiquidGlassCard(BYTE *px, int w, int h, int pad, int cw, int ch, double radius, double opacity, const std::wstring &preset) {
+void PaintLiquidGlassCard(BYTE *px, int w, int h, int pad, int cw, int ch, double radius, double opacity, const std::wstring &preset, double dpiScale) {
     double cx = pad + cw * 0.5;
     double cy = pad + ch * 0.5;
     double hx = cw * 0.5 - radius;
     double hy = ch * 0.5 - radius;
     double baseAlpha = std::max(140.0, std::min(248.0, opacity * 255.0));
+    double borderW = std::max(1.25, 1.75 * dpiScale);
+    double shadowOffY = 3.0 * dpiScale;
 
     double topR = 11.0, topG = 42.0, topB = 31.0;
     double botR = 6.0, botG = 22.0, botB = 17.0;
@@ -62,7 +71,7 @@ void PaintLiquidGlassCard(BYTE *px, int w, int h, int pad, int cw, int ch, doubl
 
             if (dist > 0.75) {
                 double sdx = std::fabs(x - cx) - hx;
-                double sdy = std::fabs(y - (cy + 3.0)) - hy;
+                double sdy = std::fabs(y - (cy + shadowOffY)) - hy;
                 double sdist = std::hypot(std::max(sdx, 0.0), std::max(sdy, 0.0)) + std::min(std::max(sdx, sdy), 0.0) - radius;
                 if (sdist > 0.0 && sdist < static_cast<double>(pad)) {
                     double t = 1.0 - sdist / static_cast<double>(pad);
@@ -87,12 +96,12 @@ void PaintLiquidGlassCard(BYTE *px, int w, int h, int pad, int cw, int ch, doubl
                 b += sheen * 1.0;
             }
 
-            if (dist > -1.75) {
+            if (dist > -borderW) {
                 double goldMix = 0.5 + 0.5 * std::sin((tx + ty) * 3.1415926);
                 double gr = 196.0 + 48.0 * goldMix;
                 double gg = 156.0 + 58.0 * goldMix;
                 double gb = 46.0 + 68.0 * goldMix;
-                double edgeMix = std::max(0.0, std::min(1.0, (dist + 1.75) / 1.25));
+                double edgeMix = std::max(0.0, std::min(1.0, (dist + borderW) / std::max(1.0, borderW * 0.72)));
                 r = r * (1.0 - edgeMix) + gr * edgeMix;
                 g = g * (1.0 - edgeMix) + gg * edgeMix;
                 b = b * (1.0 - edgeMix) + gb * edgeMix;
@@ -104,11 +113,12 @@ void PaintLiquidGlassCard(BYTE *px, int w, int h, int pad, int cw, int ch, doubl
     }
 }
 
-void FillGoldPill(BYTE *px, int bufW, int bufH, int x0, int y0, int pw, int ph, double rad) {
+void FillGoldPill(BYTE *px, int bufW, int bufH, int x0, int y0, int pw, int ph, double rad, double dpiScale) {
     double cx = x0 + pw * 0.5;
     double cy = y0 + ph * 0.5;
     double hx = pw * 0.5 - rad;
     double hy = ph * 0.5 - rad;
+    double strokeW = std::max(1.0, 1.25 * dpiScale);
     int yMin = std::max(0, y0 - 1), yMax = std::min(bufH, y0 + ph + 1);
     int xMin = std::max(0, x0 - 1), xMax = std::min(bufW, x0 + pw + 1);
     for (int y = yMin; y < yMax; ++y) {
@@ -118,7 +128,7 @@ void FillGoldPill(BYTE *px, int bufW, int bufH, int x0, int y0, int pw, int ph, 
             double d = std::hypot(std::max(dx, 0.0), std::max(dy, 0.0)) + std::min(std::max(dx, dy), 0.0) - rad;
             if (d > 0.6) continue;
             double cov = (d > -0.6) ? std::max(0.0, std::min(1.0, 0.5 - d / 1.2)) : 1.0;
-            if (d > -1.25) {
+            if (d > -strokeW) {
                 BlendPixel(px, bufW, x, y, 244, 218, 134, static_cast<BYTE>(185 * cov));
             } else {
                 BlendPixel(px, bufW, x, y, 212, 175, 55, static_cast<BYTE>(68 * cov));
@@ -140,6 +150,48 @@ CJovqoCandidateWindow::~CJovqoCandidateWindow() {
         Gdiplus::GdiplusShutdown(gdipToken_);
         gdipToken_ = 0;
     }
+}
+
+int CJovqoCandidateWindow::QueryMonitorDpi(HMONITOR hMon, HWND hwnd, HDC fallbackDC) {
+    // 1. Prefer Shcore!GetDpiForMonitor (Per-Monitor DPI on Win 8.1+ / Win10 / Win11)
+    if (hMon) {
+        HMODULE hShcore = GetModuleHandleW(L"shcore.dll");
+        if (!hShcore) {
+            hShcore = LoadLibraryW(L"shcore.dll");
+        }
+        if (hShcore) {
+            auto pGetDpiForMonitor = reinterpret_cast<GetDpiForMonitorFn>(
+                GetProcAddress(hShcore, "GetDpiForMonitor"));
+            if (pGetDpiForMonitor) {
+                UINT dpiX = 0, dpiY = 0;
+                if (SUCCEEDED(pGetDpiForMonitor(hMon, 0 /* MDT_EFFECTIVE_DPI */, &dpiX, &dpiY)) && dpiX > 0) {
+                    return jovqo_dpi::DpiMetrics::FromDpi(static_cast<int>(dpiX)).dpi;
+                }
+            }
+        }
+    }
+    // 2. Fallback to User32!GetDpiForWindow (Win10 1607+)
+    if (hwnd) {
+        HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+        if (hUser32) {
+            auto pGetDpiForWindow = reinterpret_cast<GetDpiForWindowFn>(
+                GetProcAddress(hUser32, "GetDpiForWindow"));
+            if (pGetDpiForWindow) {
+                UINT wDpi = pGetDpiForWindow(hwnd);
+                if (wDpi > 0) {
+                    return jovqo_dpi::DpiMetrics::FromDpi(static_cast<int>(wDpi)).dpi;
+                }
+            }
+        }
+    }
+    // 3. Final fallback to GDI LOGPIXELSX / 96
+    if (fallbackDC) {
+        int gdiDpi = GetDeviceCaps(fallbackDC, LOGPIXELSX);
+        if (gdiDpi > 0) {
+            return jovqo_dpi::DpiMetrics::FromDpi(gdiDpi).dpi;
+        }
+    }
+    return jovqo_dpi::kBaseDpi;
 }
 
 bool CJovqoCandidateWindow::Create() {
@@ -168,6 +220,7 @@ void CJovqoCandidateWindow::Destroy() {
         DestroyWindow(hwnd_);
         hwnd_ = nullptr;
     }
+    hasLastState_ = false;
 }
 
 void CJovqoCandidateWindow::Hide() {
@@ -175,6 +228,14 @@ void CJovqoCandidateWindow::Hide() {
         ShowWindow(hwnd_, SW_HIDE);
     }
     hitBoxes_.clear();
+    hasLastState_ = false;
+}
+
+void CJovqoCandidateWindow::OnDpiChanged(int newDpi) {
+    currentDpi_ = jovqo_dpi::DpiMetrics::FromDpi(newDpi).dpi;
+    if (hwnd_ && IsWindowVisible(hwnd_) && hasLastState_) {
+        ShowAndRender(lastResp_, lastPage_, lastSelectedIndex_, lastCaretRect_, onSelect_);
+    }
 }
 
 LRESULT CALLBACK CJovqoCandidateWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -186,6 +247,11 @@ LRESULT CALLBACK CJovqoCandidateWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, 
     auto *self = reinterpret_cast<CJovqoCandidateWindow *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (msg == WM_MOUSEACTIVATE) {
         return MA_NOACTIVATE; // Never steal focus from the TSF host application!
+    }
+    if (msg == WM_DPICHANGED && self) {
+        int newDpi = static_cast<int>(HIWORD(wp));
+        self->OnDpiChanged(newDpi);
+        return 0;
     }
     if (msg == WM_LBUTTONUP && self) {
         int x = static_cast<short>(LOWORD(lp));
@@ -220,7 +286,23 @@ void CJovqoCandidateWindow::ShowAndRender(
     }
 
     onSelect_ = std::move(onSelectCallback);
+    lastResp_ = resp;
+    lastPage_ = page;
+    lastSelectedIndex_ = selectedIndex;
+    lastCaretRect_ = caretRect;
+    hasLastState_ = true;
     hitBoxes_.clear();
+
+    // Determine target monitor & Per-Monitor DPI before measuring/rendering
+    POINT anchor = {caretRect.left, caretRect.bottom};
+    if (anchor.x == 0 && anchor.y == 0) {
+        GetCursorPos(&anchor);
+    }
+    HMONITOR hMon = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
+    HDC screenDC = GetDC(nullptr);
+    currentDpi_ = QueryMonitorDpi(hMon, hwnd_, screenDC);
+    const jovqo_dpi::DpiMetrics dpi = jovqo_dpi::DpiMetrics::FromDpi(currentDpi_);
+    const double dpiScale = dpi.Scale();
 
     int pageSize = std::max(5, std::min(9, resp.candidateCount));
     int total = static_cast<int>(resp.candidates.size());
@@ -230,38 +312,38 @@ void CJovqoCandidateWindow::ShowAndRender(
     int start = page * pageSize;
     int end = std::min(total, start + pageSize);
 
-    float fontSize = static_cast<float>(std::max(13, std::min(22, resp.fontSize)));
-    const int shadowPad = 14;
-    const int innerPadX = 16;
-    const int headerH = 34;
+    const int fontSizeDip = std::max(13, std::min(22, resp.fontSize));
+    const float fontSize = dpi.ScaleFloat(static_cast<float>(fontSizeDip));
+    const int shadowPad = dpi.ScaleInt(14);
+    const int innerPadX = dpi.ScaleInt(16);
+    const int headerH = dpi.ScaleInt(34);
 
     int cardW = 0, cardH = 0;
     if (resp.verticalLayout) {
-        cardW = 280;
+        cardW = dpi.ScaleInt(280);
         for (int i = start; i < end; ++i) {
-            int est = static_cast<int>(resp.candidates[i].text.size()) * static_cast<int>(fontSize + 2) + 120;
+            int est = static_cast<int>(resp.candidates[i].text.size()) * static_cast<int>(std::ceil(fontSize) + dpi.ScaleInt(2)) + dpi.ScaleInt(120);
             cardW = std::max(cardW, est);
         }
-        cardW = std::min(cardW, 460);
-        int rowH = static_cast<int>(fontSize) + 18;
-        cardH = headerH + 12 + std::max(1, end - start) * rowH + 10;
+        cardW = std::min(cardW, dpi.ScaleInt(460));
+        int rowH = dpi.ScaleInt(fontSizeDip + 18);
+        cardH = headerH + dpi.ScaleInt(12) + std::max(1, end - start) * rowH + dpi.ScaleInt(10);
     } else {
         int rowW = innerPadX * 2;
         for (int i = start; i < end; ++i) {
             const auto &c = resp.candidates[i];
-            int w = static_cast<int>(c.text.size()) * static_cast<int>(fontSize + 2) + 46;
-            if (!c.badge.empty()) w += static_cast<int>(c.badge.size()) * 13 + 14;
+            int w = static_cast<int>(c.text.size()) * static_cast<int>(std::ceil(fontSize) + dpi.ScaleInt(2)) + dpi.ScaleInt(46);
+            if (!c.badge.empty()) w += static_cast<int>(c.badge.size()) * dpi.ScaleInt(13) + dpi.ScaleInt(14);
             rowW += w;
         }
-        int minW = static_cast<int>(resp.displayCode.size()) * 11 + 210;
-        cardW = std::min(780, std::max(minW, rowW));
-        cardH = headerH + static_cast<int>(fontSize) + 32;
+        int minW = static_cast<int>(resp.displayCode.size()) * dpi.ScaleInt(11) + dpi.ScaleInt(210);
+        cardW = std::min(dpi.ScaleInt(780), std::max(minW, rowW));
+        cardH = headerH + dpi.ScaleInt(fontSizeDip + 32);
     }
 
     int totalW = cardW + shadowPad * 2;
     int totalH = cardH + shadowPad * 2;
 
-    HDC screenDC = GetDC(nullptr);
     HDC memDC = CreateCompatibleDC(screenDC);
 
     BITMAPINFO bi = {};
@@ -283,12 +365,16 @@ void CJovqoCandidateWindow::ShowAndRender(
     BYTE *pixels = static_cast<BYTE *>(bits);
     std::memset(pixels, 0, static_cast<size_t>(totalW * totalH * 4));
 
-    double rad = std::max(8.0, std::min(22.0, static_cast<double>(resp.borderRadius)));
-    PaintLiquidGlassCard(pixels, totalW, totalH, shadowPad, cardW, cardH, rad, resp.glassOpacity, resp.preset);
+    double rad = dpi.ScaleDouble(std::max(8.0, std::min(22.0, static_cast<double>(resp.borderRadius))));
+    PaintLiquidGlassCard(pixels, totalW, totalH, shadowPad, cardW, cardH, rad, resp.glassOpacity, resp.preset, dpiScale);
 
     int sepY = shadowPad + headerH;
-    for (int x = shadowPad + 14; x < shadowPad + cardW - 14; ++x) {
-        BlendPixel(pixels, totalW, x, sepY, 212, 175, 55, 58);
+    int sepInset = dpi.ScaleInt(14);
+    int sepThickness = std::max(1, dpi.ScaleInt(1));
+    for (int dy = 0; dy < sepThickness && sepY + dy < totalH; ++dy) {
+        for (int x = shadowPad + sepInset; x < shadowPad + cardW - sepInset; ++x) {
+            BlendPixel(pixels, totalW, x, sepY + dy, 212, 175, 55, 58);
+        }
     }
 
     {
@@ -297,8 +383,8 @@ void CJovqoCandidateWindow::ShowAndRender(
         gfx.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
 
         Gdiplus::FontFamily ff(L"Microsoft YaHei UI");
-        Gdiplus::Font headerFont(&ff, 13.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::Font pagerFont(&ff, 11.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::Font headerFont(&ff, dpi.ScaleFloat(13.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font pagerFont(&ff, dpi.ScaleFloat(11.5f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
         Gdiplus::Font candFont(&ff, fontSize, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
 
         Gdiplus::SolidBrush goldBrush(Gdiplus::Color(255, 242, 214, 128));
@@ -308,41 +394,61 @@ void CJovqoCandidateWindow::ShowAndRender(
 
         std::wstring modeTag = resp.privacyMode ? L"隐私" : (resp.modeLabel.empty() ? L"拼音" : resp.modeLabel);
         std::wstring hdr = L"JOVQO·" + modeTag + L"  " + resp.displayCode;
-        Gdiplus::RectF hdrRc(static_cast<float>(shadowPad + innerPadX), static_cast<float>(shadowPad + 8),
-                             static_cast<float>(cardW - 86), 24.0f);
+        Gdiplus::RectF hdrRc(
+            static_cast<float>(shadowPad + innerPadX),
+            static_cast<float>(shadowPad + dpi.ScaleInt(8)),
+            static_cast<float>(cardW - dpi.ScaleInt(86)),
+            dpi.ScaleFloat(24.0f));
         gfx.DrawString(hdr.c_str(), -1, &headerFont, hdrRc, nullptr, &goldBrush);
 
         if (totalPages > 1) {
             WCHAR pgBuf[32];
             wsprintfW(pgBuf, L"%d/%d", page + 1, totalPages);
-            Gdiplus::RectF pgRc(static_cast<float>(shadowPad + cardW - 60), static_cast<float>(shadowPad + 9), 50.0f, 20.0f);
+            Gdiplus::RectF pgRc(
+                static_cast<float>(shadowPad + cardW - dpi.ScaleInt(60)),
+                static_cast<float>(shadowPad + dpi.ScaleInt(9)),
+                dpi.ScaleFloat(50.0f),
+                dpi.ScaleFloat(20.0f));
             gfx.DrawString(pgBuf, -1, &pagerFont, pgRc, nullptr, &mutedBrush);
         }
 
+        const double pillRad = dpi.ScaleDouble(9.0);
         if (resp.verticalLayout) {
-            int rowH = static_cast<int>(fontSize) + 18;
+            int rowH = dpi.ScaleInt(fontSizeDip + 18);
+            int pad8 = dpi.ScaleInt(8);
+            int pad6 = dpi.ScaleInt(6);
+            int pad4 = dpi.ScaleInt(4);
+            int pad3 = dpi.ScaleInt(3);
             for (int i = start; i < end; ++i) {
                 int local = i - start;
                 const auto &c = resp.candidates[i];
-                int ry = shadowPad + headerH + 6 + local * rowH;
-                RECT hit = {shadowPad + 8, ry, shadowPad + cardW - 8, ry + rowH - 3};
+                int ry = shadowPad + headerH + pad6 + local * rowH;
+                RECT hit = {shadowPad + pad8, ry, shadowPad + cardW - pad8, ry + rowH - pad3};
                 hitBoxes_.push_back({hit, local});
                 if (local == selectedIndex) {
                     gfx.Flush(Gdiplus::FlushIntentionSync);
-                    FillGoldPill(pixels, totalW, totalH, hit.left, hit.top, hit.right - hit.left, hit.bottom - hit.top, 9.0);
+                    FillGoldPill(pixels, totalW, totalH, hit.left, hit.top, hit.right - hit.left, hit.bottom - hit.top, pillRad, dpiScale);
                 }
                 WCHAR num[16];
                 wsprintfW(num, L"%d. ", local + 1);
                 std::wstring line = std::wstring(num) + c.text;
                 if (!c.badge.empty()) line += L" [" + c.badge + L"]";
-                Gdiplus::RectF rc(static_cast<float>(shadowPad + innerPadX), static_cast<float>(ry + 4),
-                                  static_cast<float>(cardW - 32), static_cast<float>(rowH));
+                Gdiplus::RectF rc(
+                    static_cast<float>(shadowPad + innerPadX),
+                    static_cast<float>(ry + pad4),
+                    static_cast<float>(cardW - innerPadX * 2),
+                    static_cast<float>(rowH));
                 gfx.DrawString(line.c_str(), -1, &candFont, rc, nullptr, local == selectedIndex ? &activeBrush : &textBrush);
             }
         } else {
             int curX = shadowPad + innerPadX;
-            int rowY = shadowPad + headerH + 8;
-            int rowH = static_cast<int>(fontSize) + 16;
+            int rowY = shadowPad + headerH + dpi.ScaleInt(8);
+            int rowH = dpi.ScaleInt(fontSizeDip + 16);
+            int pad14 = dpi.ScaleInt(14);
+            int pad10 = dpi.ScaleInt(10);
+            int pad8 = dpi.ScaleInt(8);
+            int pad5 = dpi.ScaleInt(5);
+            int pad2 = dpi.ScaleInt(2);
             for (int i = start; i < end; ++i) {
                 int local = i - start;
                 const auto &c = resp.candidates[i];
@@ -351,32 +457,30 @@ void CJovqoCandidateWindow::ShowAndRender(
                 std::wstring item = std::wstring(num) + c.text;
                 if (!c.badge.empty()) item += L"·" + c.badge;
 
-                Gdiplus::RectF layout(0, 0, 500, static_cast<float>(rowH));
+                Gdiplus::RectF layout(0, 0, dpi.ScaleFloat(500.0f), static_cast<float>(rowH));
                 Gdiplus::RectF measured;
                 gfx.MeasureString(item.c_str(), -1, &candFont, layout, &measured);
-                int itemW = static_cast<int>(std::ceil(measured.Width)) + 14;
-                if (curX + itemW > shadowPad + cardW - 8) break;
+                int itemW = static_cast<int>(std::ceil(measured.Width)) + pad14;
+                if (curX + itemW > shadowPad + cardW - pad8) break;
 
-                RECT hit = {curX - 5, rowY - 2, curX + itemW - 2, rowY + rowH - 2};
+                RECT hit = {curX - pad5, rowY - pad2, curX + itemW - pad2, rowY + rowH - pad2};
                 hitBoxes_.push_back({hit, local});
                 if (local == selectedIndex) {
                     gfx.Flush(Gdiplus::FlushIntentionSync);
-                    FillGoldPill(pixels, totalW, totalH, hit.left, hit.top, hit.right - hit.left, hit.bottom - hit.top, 9.0);
+                    FillGoldPill(pixels, totalW, totalH, hit.left, hit.top, hit.right - hit.left, hit.bottom - hit.top, pillRad, dpiScale);
                 }
-                Gdiplus::RectF drawRc(static_cast<float>(curX), static_cast<float>(rowY + 2),
-                                      static_cast<float>(itemW + 10), static_cast<float>(rowH));
+                Gdiplus::RectF drawRc(
+                    static_cast<float>(curX),
+                    static_cast<float>(rowY + pad2),
+                    static_cast<float>(itemW + pad10),
+                    static_cast<float>(rowH));
                 gfx.DrawString(item.c_str(), -1, &candFont, drawRc, nullptr, local == selectedIndex ? &activeBrush : &textBrush);
-                curX += itemW + 8;
+                curX += itemW + pad8;
             }
         }
     }
 
     // Clamp position cleanly to monitor work area where caret lives
-    POINT anchor = {caretRect.left, caretRect.bottom};
-    if (anchor.x == 0 && anchor.y == 0) {
-        GetCursorPos(&anchor);
-    }
-    HMONITOR hMon = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi = {};
     mi.cbSize = sizeof(mi);
     RECT work = {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
@@ -384,16 +488,12 @@ void CJovqoCandidateWindow::ShowAndRender(
         work = mi.rcWork;
     }
 
-    int dstX = anchor.x - shadowPad;
-    int dstY = anchor.y + 6 - shadowPad;
-    if (dstX + totalW > work.right - 4) dstX = work.right - totalW - 4;
-    if (dstX < work.left + 4) dstX = work.left + 4;
-    if (dstY + totalH > work.bottom - 4) {
-        dstY = caretRect.top - totalH + shadowPad - 4;
-    }
-    if (dstY < work.top + 4) dstY = work.top + 4;
+    const auto placed = jovqo_dpi::ClampCandidateWindowPos(
+        anchor.x, anchor.y, caretRect.top,
+        totalW, totalH, shadowPad,
+        work.left, work.top, work.right, work.bottom, dpi);
 
-    POINT ptDst = {dstX, dstY};
+    POINT ptDst = {placed.x, placed.y};
     SIZE sz = {totalW, totalH};
     POINT ptSrc = {0, 0};
     BLENDFUNCTION bf = {};

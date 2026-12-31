@@ -53,6 +53,7 @@ package ota
 import (
 	"archive/zip"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -203,6 +204,11 @@ type Result struct {
 	// gh-proxy.org -> direct.
 	FallbackDownloadURL string `json:"fallback_download_url,omitempty"`
 	FallbackSHA256URL   string `json:"fallback_sha256_url,omitempty"`
+	// Ed25519 OTA signature fields (JOVQO OTA Signature v1).
+	Signature      string `json:"signature,omitempty"`
+	KeyID          string `json:"key_id,omitempty"`
+	SigURL         string `json:"sig_url,omitempty"`
+	FallbackSigURL string `json:"fallback_sig_url,omitempty"`
 	// Source names the route that served the release metadata:
 	// "direct" (releases/latest redirect), a mirror host such as
 	// "gh-proxy.com" (atom feed), a manifest host such as
@@ -255,6 +261,11 @@ type Client struct {
 	// value above the 5s cap) means 5s, a smaller value is honoured
 	// (tests). One manifest source never gets more than 5s.
 	ManifestTimeout time.Duration
+	// TrustedPublicKeys, RevokedKeyIDs, and RequireSignature configure
+	// Ed25519 OTA signature verification (JOVQO OTA Signature v1).
+	TrustedPublicKeys map[string]ed25519.PublicKey
+	RevokedKeyIDs     map[string]bool
+	RequireSignature  bool
 
 	// mirrorAllURLs applies mirror prefixes to non-GitHub URLs too.
 	// Test-only: dummy servers run on loopback, which production
@@ -599,11 +610,13 @@ type releaseMeta struct {
 	title       string
 	notes       string
 	publishedAt string
-	// R2 manifest only: asset/sha256/size for the R2 download chain.
-	asset  string
-	sha256 string
-	size   int64
-	r2     bool
+	// R2 manifest only: asset/sha256/size/signature for the R2 download chain.
+	asset     string
+	sha256    string
+	size      int64
+	signature string
+	keyID     string
+	r2        bool
 }
 
 // checkAttempt is one metadata source in the check chain.
@@ -725,6 +738,12 @@ func (c *Client) checkLatestWeb(ctx context.Context, res Result) Result {
 				res.FallbackSHA256URL = res.FallbackDownloadURL + ".sha256"
 				res.ExpectedSHA256 = meta.sha256
 				res.Size = meta.size
+				if meta.signature != "" {
+					res.Signature = meta.signature
+					res.KeyID = meta.keyID
+					res.SigURL = res.DownloadURL + ".sig"
+					res.FallbackSigURL = res.FallbackDownloadURL + ".sig"
+				}
 			} else {
 				// CI asset names are fixed (release.yml):
 				// jovqo-ime-windows-v{version}.zip plus its same-name
@@ -998,11 +1017,13 @@ func (c *Client) fetchR2Manifest(ctx context.Context, att checkAttempt) (release
 		return meta, resp.StatusCode, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	var manifest struct {
-		Version string `json:"version"`
-		Asset   string `json:"asset"`
-		SHA256  string `json:"sha256"`
-		Size    *int64 `json:"size"`
-		Notes   string `json:"notes"`
+		Version   string `json:"version"`
+		Asset     string `json:"asset"`
+		SHA256    string `json:"sha256"`
+		Size      *int64 `json:"size"`
+		Notes     string `json:"notes"`
+		Signature string `json:"signature"`
+		KeyID     string `json:"key_id"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxManifestBytes)).Decode(&manifest); err != nil {
 		return meta, resp.StatusCode, fmt.Errorf("invalid R2 manifest: %w", err)
@@ -1024,11 +1045,26 @@ func (c *Client) fetchR2Manifest(ctx context.Context, att checkAttempt) (release
 	if manifest.Size == nil || *manifest.Size <= 0 {
 		return meta, resp.StatusCode, fmt.Errorf("R2 manifest has invalid size")
 	}
+	sig := strings.TrimSpace(manifest.Signature)
+	kid := strings.TrimSpace(manifest.KeyID)
+	if sig != "" || kid != "" {
+		if kid == "" {
+			kid = DefaultSigningKeyID
+		}
+		if !keyIDRe.MatchString(kid) {
+			return meta, resp.StatusCode, fmt.Errorf("R2 manifest has invalid key_id")
+		}
+		if _, serr := decodeSignatureBytes(sig); serr != nil {
+			return meta, resp.StatusCode, fmt.Errorf("R2 manifest has invalid signature")
+		}
+	}
 	meta.tag = version
 	meta.notes = manifest.Notes
 	meta.asset = manifest.Asset
 	meta.sha256 = sha
 	meta.size = *manifest.Size
+	meta.signature = sig
+	meta.keyID = kid
 	meta.r2 = true
 	return meta, resp.StatusCode, nil
 }
@@ -1297,6 +1333,28 @@ func (c *Client) downloadVerified(ctx context.Context, info Result, destDir stri
 		return "", 0, 0, err
 	}
 
+	enforceSig := c.signatureEnforced(info)
+	sigKeyID := strings.TrimSpace(info.KeyID)
+	if sigKeyID == "" {
+		sigKeyID = DefaultSigningKeyID
+	}
+	sigB64 := strings.TrimSpace(info.Signature)
+	if enforceSig && sigB64 == "" {
+		sigURL := info.SigURL
+		if sigURL == "" {
+			sigURL = info.DownloadURL + ".sig"
+		}
+		fbSigURL := info.FallbackSigURL
+		if fbSigURL == "" && info.FallbackDownloadURL != "" {
+			fbSigURL = info.FallbackDownloadURL + ".sig"
+		}
+		var serr error
+		sigKeyID, sigB64, serr = c.fetchSignature(ctx, sigURL, fbSigURL)
+		if serr != nil {
+			return "", 0, 0, serr
+		}
+	}
+
 	if err := os.MkdirAll(destDir, 0o755); err != nil {
 		return "", 0, 0, err
 	}
@@ -1341,6 +1399,18 @@ func (c *Client) downloadVerified(ctx context.Context, info Result, destDir stri
 			sawMismatch = true
 			failures = append(failures, cand.name+": SHA-256 mismatch, download deleted")
 			continue
+		}
+		if enforceSig {
+			var trusted map[string]ed25519.PublicKey
+			var revoked map[string]bool
+			if c != nil {
+				trusted = c.TrustedPublicKeys
+				revoked = c.RevokedKeyIDs
+			}
+			if serr := VerifyPayloadSignature(Repo, info.LatestVersion, name, gotHash, sigB64, sigKeyID, trusted, revoked); serr != nil {
+				_ = os.Remove(partial)
+				return "", written, written, serr
+			}
 		}
 		_ = os.Remove(final)
 		if err := os.Rename(partial, final); err != nil {

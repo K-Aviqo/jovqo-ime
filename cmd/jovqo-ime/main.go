@@ -69,7 +69,7 @@ func main() {
 	privacy := modules.NewPrivacyGuard()
 	cloud := modules.NewCloudLexicon(ds, privacy)
 	eng.SetCloudQuerier(cloud)
-	modules.StartDictUpdater(cfgMgr, eng, dataDir)
+	dictMgr := modules.StartDictUpdater(cfgMgr, eng, dataDir)
 
 	handwriting := modules.NewHandwritingRecognizer(ds.StrokeEntries)
 	clipboard := modules.NewClipboardManager(dataDir)
@@ -104,6 +104,7 @@ func main() {
 	app := &server.App{
 		CfgMgr:      cfgMgr,
 		Engine:      eng,
+		DictMgr:     dictMgr,
 		Handwriting: handwriting,
 		Clipboard:   clipboard,
 		Cloud:       cloud,

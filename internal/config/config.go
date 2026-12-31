@@ -11,7 +11,7 @@ const (
 	BrandName   = "JOVQO"
 	AppName     = "JOVQO 中文输入法"
 	AuthorName  = "JOVQO"
-	Version     = "1.1.6"
+	Version     = "1.3.3"
 	DefaultPort = 18620
 )
 
@@ -159,6 +159,7 @@ type Config struct {
 	SmartCorrection   bool             `json:"smart_correction"`    // 拼写纠错
 	SmartAssociation  bool             `json:"smart_association"`   // 智能联想
 	EmojiTrigger      bool             `json:"emoji_trigger"`       // 候选条表情触发
+	EmojiFallbackMode string           `json:"emoji_fallback_mode"` // auto | classic | kaomoji | text
 	QuickPhraseEnable bool             `json:"quick_phrase_enable"` // 快捷短语
 	ClipboardEnable   bool             `json:"clipboard_enable"`    // 剪贴板历史
 	ClipboardMaxItems int              `json:"clipboard_max_items"`
@@ -192,6 +193,7 @@ func DefaultConfig() *Config {
 		SmartCorrection:   true,
 		SmartAssociation:  true,
 		EmojiTrigger:      true,
+		EmojiFallbackMode: "auto",
 		QuickPhraseEnable: true,
 		ClipboardEnable:   true,
 		ClipboardMaxItems: 120,

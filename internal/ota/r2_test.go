@@ -105,7 +105,7 @@ func newR2World(t *testing.T) *r2World {
 // Download then comes from R2 files only.
 func TestR2FirstCheckAndDownload(t *testing.T) {
 	w := newR2World(t)
-	res := w.client.CheckLatestContext(t.Context(), "1.1.6")
+	res := w.client.CheckLatestContext(t.Context(), "1.3.3")
 	if res.Status != StatusUpdate || !res.Updatable || res.LatestVersion != "9.9.9" {
 		t.Fatalf("expected updatable v9.9.9 via R2, got %+v", res)
 	}
@@ -150,7 +150,7 @@ func TestR2FirstCheckAndDownload(t *testing.T) {
 func TestR2FilesDownFallsBackToMirror(t *testing.T) {
 	w := newR2World(t)
 	w.filesStatus = http.StatusNotFound
-	res := w.client.CheckLatestContext(t.Context(), "1.1.6")
+	res := w.client.CheckLatestContext(t.Context(), "1.3.3")
 	if res.Status != StatusUpdate || res.Source != "r2" {
 		t.Fatalf("expected update via R2 manifest, got %+v", res)
 	}
@@ -184,7 +184,7 @@ func TestR2InvalidManifestFallsBackToMirror(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			w := newR2World(t)
 			w.manifestBody = func() []byte { return body }
-			res := w.client.CheckLatestContext(t.Context(), "1.1.6")
+			res := w.client.CheckLatestContext(t.Context(), "1.3.3")
 			if res.Status != StatusUpdate || res.LatestVersion != "9.9.9" {
 				t.Fatalf("expected update via mirror fallback, got %+v", res)
 			}
@@ -205,12 +205,12 @@ func TestR2LatestIsDefinitive(t *testing.T) {
 	w := newR2World(t)
 	w.manifestBody = func() []byte {
 		body, _ := json.Marshal(map[string]any{
-			"version": "1.1.6", "asset": "jovqo-ime-windows-v1.1.6.zip",
+			"version": "1.3.3", "asset": "jovqo-ime-windows-v1.3.3.zip",
 			"sha256": sha256Hex(w.pkg), "size": len(w.pkg), "notes": "",
 		})
 		return body
 	}
-	res := w.client.CheckLatestContext(t.Context(), "1.1.6")
+	res := w.client.CheckLatestContext(t.Context(), "1.3.3")
 	if res.Status != StatusLatest || res.Source != "r2" || res.Updatable {
 		t.Fatalf("expected latest via R2, got %+v", res)
 	}

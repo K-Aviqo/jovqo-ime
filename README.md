@@ -1,4 +1,4 @@
-# JOVQO 中文输入法 v1.1.0 (Windows TSF 系统级输入法)
+# JOVQO 中文输入法 v1.3.3 (Windows TSF 系统级输入法)
 
 > **母品牌**：JOVQO  
 > **作者**：JOVQO  
